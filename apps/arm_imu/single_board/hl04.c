@@ -23,6 +23,7 @@
 #define ARM_HL04_FRAME_OVERHEAD   6U
 #define ARM_HL04_UART_BUFFER_SIZE 256U
 #define ARM_HL04_READ_BUFFER_SIZE 128U
+#define ARM_HL04_PROBE_LINE_SIZE   80U
 #define ARM_HL04_CAN_FILTER_BANK  14U
 
 typedef enum
@@ -60,8 +61,16 @@ typedef struct
     uint32_t          uart_diag_prev_error_count;
     uint32_t          uart_current_baud;
     uint8_t           uart_recovery_attempted;
+    uint8_t           uart_probe_stage;
+    uint8_t           uart_probe_line_length;
     uint8_t           uart_data_detected_logged;
+    uint8_t           uart_boot_detected;
+    uint8_t           uart_boot_recovery_attempted;
     uint8_t           uart_diag_have_dma_position;
+    ULONG             uart_probe_tick;
+    ULONG             uart_probe_capture_until;
+    ULONG             uart_boot_recovery_tick;
+    char              uart_probe_line[ARM_HL04_PROBE_LINE_SIZE];
 } Arm_Hl04_Context_t;
 
 BUFFER_SECTION static uint8_t g_arm_hl04_uart_buffer[ARM_HL04_UART_BUFFER_SIZE];
@@ -189,6 +198,73 @@ static uint8_t arm_hl04_uart_set_baud(uint32_t baud_rate)
     g_arm_hl04_context.uart_current_baud = baud_rate;
     return 1U;
 }
+
+#if (ARM_DUAL_IMU_UART_PROBE_ENABLE != 0)
+/**
+ * @brief 在异常波特率回退后查询 HI04 状态，不修改任何配置。
+ * @param command ASCII 命令，函数内部补充 CRLF。
+ * @param name 日志中的命令名称。
+ * @return 1 表示主控 UART 接受并发送完成，0 表示发送失败。
+ * @note 只允许诊断查询和一次性恢复命令；不得加入 SAVECONFIG 或 FRESET。
+ */
+static uint8_t arm_hl04_uart_probe_command(const char *command, const char *name)
+{
+    uint8_t tx_buffer[32];
+    size_t  command_length = strlen(command);
+    if (command_length + 2U > sizeof(tx_buffer)) return 0U;
+
+    memcpy(tx_buffer, command, command_length);
+    tx_buffer[command_length]     = '\r';
+    tx_buffer[command_length + 1U] = '\n';
+    int sent = BSP_UART_Send(g_arm_hl04_context.uart, tx_buffer, (uint32_t)(command_length + 2U),
+                             ARM_DUAL_IMU_UART_PROBE_TIMEOUT_MS);
+    if (sent < 0)
+    {
+        LOG_W("HL04 UART probe failed: %s", name);
+        return 0U;
+    }
+
+    LOG_W("HL04 UART probe sent: %s", name);
+    return 1U;
+}
+
+/**
+ * @brief 临时按行记录只读查询的 ASCII 响应。
+ * @param byte 当前 UART 接收字节。
+ * @retval 无。
+ * @note 超长行会分段输出；捕获窗口结束后自动停止，不参与正常 HI91 解析。
+ */
+static void arm_hl04_uart_probe_capture(uint8_t byte)
+{
+    if (g_arm_hl04_context.uart_probe_stage == 0U ||
+        (int32_t)(tx_time_get() - g_arm_hl04_context.uart_probe_capture_until) >= 0)
+        return;
+
+    if (byte == '\r') return;
+    if (byte == '\n' || g_arm_hl04_context.uart_probe_line_length == (ARM_HL04_PROBE_LINE_SIZE - 1U))
+    {
+        if (g_arm_hl04_context.uart_probe_line_length != 0U)
+        {
+            g_arm_hl04_context.uart_probe_line[g_arm_hl04_context.uart_probe_line_length] = '\0';
+            LOG_W("HL04 UART probe RX: %s", g_arm_hl04_context.uart_probe_line);
+#if (ARM_DUAL_IMU_UART_BOOT_RECOVERY_ENABLE != 0)
+            if (strncmp(g_arm_hl04_context.uart_probe_line, "HIBOOT", 6U) == 0)
+            {
+                g_arm_hl04_context.uart_boot_detected = 1U;
+                g_arm_hl04_context.uart_boot_recovery_tick =
+                    tx_time_get() + ARM_DUAL_IMU_UART_BOOT_RECOVERY_DELAY_MS;
+                LOG_W("HL04 Bootloader detected; one-shot REBOOT recovery scheduled");
+            }
+#endif
+            g_arm_hl04_context.uart_probe_line_length = 0U;
+        }
+        if (byte == '\n') return;
+    }
+
+    g_arm_hl04_context.uart_probe_line[g_arm_hl04_context.uart_probe_line_length++] =
+        (byte >= 0x20U && byte <= 0x7EU) ? (char)byte : '.';
+}
+#endif
 
 /**
  * @brief 解码并校验一个完整的大臂 HL04 UART 帧。
@@ -526,6 +602,7 @@ uint8_t arm_hl04_init(void)
     }
     g_arm_hl04_context.uart_start_tick = tx_time_get();
     g_arm_hl04_context.uart_current_baud = ARM_DUAL_IMU_UART_BAUD;
+    g_arm_hl04_context.uart_probe_stage = 0U;
 
     if (arm_hl04_can_init() == 0U)
     {
@@ -551,6 +628,9 @@ void arm_hl04_poll(void)
         for (uint32_t i = 0U; i < read_length; ++i)
         {
             Arm_Hl04_Uart_Data_t data;
+#if (ARM_DUAL_IMU_UART_PROBE_ENABLE != 0)
+            arm_hl04_uart_probe_capture(read_buffer[i]);
+#endif
             if (arm_hl04_parser_feed(&g_arm_hl04_context.parser, read_buffer[i], &data) != 0U) arm_hl04_uart_publish(&data);
         }
     }
@@ -644,13 +724,80 @@ void arm_hl04_poll(void)
                                      : ARM_DUAL_IMU_UART_FALLBACK_BAUD;
         if (arm_hl04_uart_set_baud(recovery_baud) != 0U)
         {
-            LOG_W("HL04 UART recovery: baud %lu -> %lu after %lu ms", (unsigned long)previous_baud,
+            LOG_W("HL04 UART recovery attempted: baud %lu -> %lu after %lu ms", (unsigned long)previous_baud,
                   (unsigned long)recovery_baud, (unsigned long)ARM_DUAL_IMU_UART_STARTUP_GRACE_MS);
+#if (ARM_DUAL_IMU_UART_PROBE_ENABLE != 0)
+            if (recovery_baud == ARM_DUAL_IMU_UART_FALLBACK_BAUD)
+                g_arm_hl04_context.uart_probe_tick = tx_time_get() + ARM_DUAL_IMU_UART_PROBE_DELAY_MS;
+#endif
         }
         else
         {
             LOG_E("HL04 UART recovery failed");
         }
+    }
+#endif
+
+#if (ARM_DUAL_IMU_UART_PROBE_ENABLE != 0)
+    if (g_arm_hl04_context.parser.packet_count == 0U &&
+        g_arm_hl04_context.uart_current_baud == ARM_DUAL_IMU_UART_FALLBACK_BAUD &&
+        g_arm_hl04_context.uart_probe_stage < 2U &&
+        (int32_t)(tx_time_get() - g_arm_hl04_context.uart_probe_tick) >= 0)
+    {
+        if (g_arm_hl04_context.uart_probe_stage == 0U)
+        {
+            (void)arm_hl04_uart_probe_command("LOG VERSION", "LOG VERSION");
+            g_arm_hl04_context.uart_probe_stage = 1U;
+            g_arm_hl04_context.uart_probe_tick = tx_time_get() + ARM_DUAL_IMU_UART_PROBE_GAP_MS;
+            g_arm_hl04_context.uart_probe_capture_until = tx_time_get() + 2000U;
+        }
+        else if (tx_time_get() >= g_arm_hl04_context.uart_probe_tick)
+        {
+            (void)arm_hl04_uart_probe_command("LOG COMCONFIG", "LOG COMCONFIG");
+            g_arm_hl04_context.uart_probe_stage = 2U;
+            g_arm_hl04_context.uart_probe_capture_until = tx_time_get() + 2000U;
+        }
+    }
+#endif
+
+#if (ARM_DUAL_IMU_UART_BOOT_RECOVERY_ENABLE != 0)
+    /*
+     * REBOOT is an application-layer command documented by HI04.  It is
+     * deliberately attempted once after the HIBOOT signature is observed;
+     * repeated resets would hide a genuine firmware or power fault.
+     */
+    if (g_arm_hl04_context.parser.packet_count == 0U &&
+        g_arm_hl04_context.uart_current_baud == ARM_DUAL_IMU_UART_FALLBACK_BAUD &&
+        g_arm_hl04_context.uart_boot_detected != 0U &&
+        g_arm_hl04_context.uart_boot_recovery_attempted == 0U &&
+        (int32_t)(tx_time_get() - g_arm_hl04_context.uart_boot_recovery_tick) >= 0)
+    {
+        g_arm_hl04_context.uart_boot_recovery_attempted = 1U;
+        if (arm_hl04_uart_probe_command("REBOOT", "REBOOT (one-shot Bootloader recovery)") != 0U)
+        {
+            g_arm_hl04_context.uart_boot_recovery_tick =
+                tx_time_get() + ARM_DUAL_IMU_UART_BOOT_RECOVERY_WAIT_MS;
+        }
+        else
+        {
+            LOG_W("HL04 Bootloader recovery command was not sent");
+            g_arm_hl04_context.uart_boot_recovery_tick = (ULONG)-1;
+        }
+    }
+
+    /* Give the module time to restart at 115200 before restoring the target baud. */
+    if (g_arm_hl04_context.uart_boot_recovery_attempted != 0U &&
+        g_arm_hl04_context.parser.packet_count == 0U &&
+        g_arm_hl04_context.uart_current_baud == ARM_DUAL_IMU_UART_FALLBACK_BAUD &&
+        g_arm_hl04_context.uart_boot_recovery_tick != (ULONG)-1 &&
+        (int32_t)(tx_time_get() - g_arm_hl04_context.uart_boot_recovery_tick) >= 0)
+    {
+        if (arm_hl04_uart_set_baud(ARM_DUAL_IMU_UART_BAUD) != 0U)
+            LOG_W("HL04 Bootloader recovery wait expired; restored baud=%lu",
+                  (unsigned long)ARM_DUAL_IMU_UART_BAUD);
+        else
+            LOG_W("HL04 Bootloader recovery baud restore failed");
+        g_arm_hl04_context.uart_boot_recovery_tick = (ULONG)-1;
     }
 #endif
 

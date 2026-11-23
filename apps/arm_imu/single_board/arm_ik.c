@@ -10,7 +10,11 @@
 #define ARM_IK_TWO_PI                 (2.0f * ARM_IK_PI)
 #define ARM_IK_JOINT_COUNT            6U
 #define ARM_IK_MAX_ITERATIONS         ARM_DUAL_IMU_IK_MAX_ITERATIONS
-#define ARM_IK_DAMPING                0.025f
+#define ARM_IK_DAMPING_MIN            0.025f
+#define ARM_IK_DAMPING_MAX            0.35f
+#define ARM_IK_POSITION_WEIGHT        5.0f /* inverse of the approximate 0.20 m arm scale */
+#define ARM_IK_ROTATION_WEIGHT        1.0f
+#define ARM_IK_LINE_SEARCH_MIN_SCALE  0.125f
 #define ARM_IK_MAX_STEP_RAD           0.20f
 #define ARM_IK_MAX_OUTPUT_DELTA_RAD   0.10f
 #define ARM_IK_POSITION_TOLERANCE_M   0.015f
@@ -88,6 +92,11 @@ typedef struct
     float                      normal[6][6];
     float                      rhs[6];
     float                      step[6];
+    float                      trial_solution[ARM_IK_JOINT_COUNT];
+    Arm_IK_Forward_Workspace_t trial_forward;
+    float                      trial_error[6];
+    float                      trial_position_error;
+    float                      trial_rotation_error;
     float                      position_error;
     float                      rotation_error;
     uint8_t                    iterations_used;
@@ -145,6 +154,47 @@ static void arm_ik_seed_variant(uint8_t variant, float seed[ARM_IK_JOINT_COUNT])
 static float arm_ik_vector_norm(const float vector[3])
 {
     return sqrtf(vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]);
+}
+
+static void arm_ik_rotation_error(const float target[3][3], const float actual[3][3], float error[3]);
+
+static void arm_ik_pose_errors(const float target_position[3], const float target_rotation[3][3], const Arm_IK_Pose_t *actual,
+                               float error[6], float *position_error, float *rotation_error)
+{
+    for (uint8_t i = 0U; i < 3U; ++i) error[i] = target_position[i] - actual->position[i];
+    arm_ik_rotation_error(target_rotation, actual->rotation, &error[3]);
+    *position_error = sqrtf(error[0] * error[0] + error[1] * error[1] + error[2] * error[2]);
+    *rotation_error = sqrtf(error[3] * error[3] + error[4] * error[4] + error[5] * error[5]);
+}
+
+static float arm_ik_cost(const float error[6])
+{
+    const float position_cost = ARM_IK_POSITION_WEIGHT * ARM_IK_POSITION_WEIGHT *
+                                (error[0] * error[0] + error[1] * error[1] + error[2] * error[2]);
+    const float rotation_cost = ARM_IK_ROTATION_WEIGHT * ARM_IK_ROTATION_WEIGHT *
+                                (error[3] * error[3] + error[4] * error[4] + error[5] * error[5]);
+    return position_cost + rotation_cost;
+}
+
+static float arm_ik_adaptive_damping(const float normal[6][6])
+{
+    float maximum = 0.0f;
+    float minimum = 1.0e30f;
+    for (uint8_t i = 0U; i < 6U; ++i)
+    {
+        const float diagonal = normal[i][i];
+        if (diagonal > maximum) maximum = diagonal;
+        if (diagonal > 1.0e-8f && diagonal < minimum) minimum = diagonal;
+    }
+    if (maximum < 1.0e-8f || minimum == 1.0e30f) return ARM_IK_DAMPING_MAX;
+
+    /* The diagonal spread is a cheap singularity indicator suitable for the
+     * MCU.  It is not a substitute for an SVD, but raises damping before a
+     * nearly singular normal equation can produce a large joint jump. */
+    float condition_proxy = sqrtf(maximum / minimum);
+    condition_proxy        = arm_imu_math_clampf(condition_proxy, 1.0f, 40.0f);
+    const float damping     = ARM_IK_DAMPING_MIN * (1.0f + 0.18f * condition_proxy);
+    return arm_imu_math_clampf(damping, ARM_IK_DAMPING_MIN, ARM_IK_DAMPING_MAX);
 }
 
 static void arm_ik_vector_cross(const float left[3], const float right[3], float output[3])
@@ -369,13 +419,8 @@ static uint8_t arm_ik_iterative_solve(const float target_position[3], const floa
     for (uint8_t iteration = 0U; iteration < ARM_IK_MAX_ITERATIONS; ++iteration)
     {
         arm_ik_forward(protocol_q, &workspace->current, workspace->joint_axis, workspace->joint_origin, &workspace->forward);
-
-        for (uint8_t i = 0U; i < 3U; ++i) workspace->error[i] = target_position[i] - workspace->current.position[i];
-        arm_ik_rotation_error(target_rotation, workspace->current.rotation, &workspace->error[3]);
-        workspace->position_error =
-            sqrtf(workspace->error[0] * workspace->error[0] + workspace->error[1] * workspace->error[1] + workspace->error[2] * workspace->error[2]);
-        workspace->rotation_error =
-            sqrtf(workspace->error[3] * workspace->error[3] + workspace->error[4] * workspace->error[4] + workspace->error[5] * workspace->error[5]);
+        arm_ik_pose_errors(target_position, target_rotation, &workspace->current, workspace->error, &workspace->position_error,
+                           &workspace->rotation_error);
         workspace->iterations_used = iteration;
         if (workspace->position_error < ARM_IK_POSITION_TOLERANCE_M && workspace->rotation_error < ARM_IK_ROTATION_TOLERANCE_RAD) return 1U;
 
@@ -402,29 +447,50 @@ static uint8_t arm_ik_iterative_solve(const float target_position[3], const floa
         {
             for (uint8_t column = 0U; column < 6U; ++column)
             {
-                for (uint8_t axis = 0U; axis < 6U; ++axis)
-                    workspace->normal[row][column] += workspace->jacobian[axis][row] * workspace->jacobian[axis][column];
+                for (uint8_t axis = 0U; axis < 3U; ++axis)
+                    workspace->normal[row][column] += ARM_IK_POSITION_WEIGHT * ARM_IK_POSITION_WEIGHT *
+                                                       workspace->jacobian[axis][row] * workspace->jacobian[axis][column];
+                for (uint8_t axis = 3U; axis < 6U; ++axis)
+                    workspace->normal[row][column] += ARM_IK_ROTATION_WEIGHT * ARM_IK_ROTATION_WEIGHT *
+                                                       workspace->jacobian[axis][row] * workspace->jacobian[axis][column];
             }
-            workspace->normal[row][row] += ARM_IK_DAMPING * ARM_IK_DAMPING;
-            for (uint8_t axis = 0U; axis < 6U; ++axis) workspace->rhs[row] += workspace->jacobian[axis][row] * workspace->error[axis];
+            for (uint8_t axis = 0U; axis < 3U; ++axis)
+                workspace->rhs[row] += ARM_IK_POSITION_WEIGHT * ARM_IK_POSITION_WEIGHT * workspace->jacobian[axis][row] * workspace->error[axis];
+            for (uint8_t axis = 3U; axis < 6U; ++axis)
+                workspace->rhs[row] += ARM_IK_ROTATION_WEIGHT * ARM_IK_ROTATION_WEIGHT * workspace->jacobian[axis][row] * workspace->error[axis];
         }
 
+        const float damping = arm_ik_adaptive_damping(workspace->normal);
+        for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint) workspace->normal[joint][joint] += damping * damping;
+
         if (arm_ik_solve_linear_6(workspace->normal, workspace->rhs, workspace->step) == 0U) return 0U;
-        for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint)
+        const float current_cost = arm_ik_cost(workspace->error);
+        uint8_t accepted = 0U;
+        for (float scale = 1.0f; scale >= ARM_IK_LINE_SEARCH_MIN_SCALE; scale *= 0.5f)
         {
-            const float bounded_step = arm_imu_math_clampf(workspace->step[joint], -ARM_IK_MAX_STEP_RAD, ARM_IK_MAX_STEP_RAD);
-            protocol_q[joint] = arm_ik_clamp_protocol_joint(joint, protocol_q[joint] + bounded_step);
+            for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint)
+            {
+                const float bounded_step = arm_imu_math_clampf(workspace->step[joint], -ARM_IK_MAX_STEP_RAD, ARM_IK_MAX_STEP_RAD);
+                workspace->trial_solution[joint] = arm_ik_clamp_protocol_joint(joint, protocol_q[joint] + scale * bounded_step);
+            }
+            arm_ik_forward(workspace->trial_solution, &workspace->trial_forward.current, workspace->joint_axis, workspace->joint_origin,
+                           &workspace->trial_forward);
+            arm_ik_pose_errors(target_position, target_rotation, &workspace->trial_forward.current, workspace->trial_error,
+                               &workspace->trial_position_error, &workspace->trial_rotation_error);
+            if (arm_ik_cost(workspace->trial_error) < current_cost)
+            {
+                memcpy(protocol_q, workspace->trial_solution, sizeof(workspace->trial_solution));
+                accepted = 1U;
+                break;
+            }
         }
+        if (accepted == 0U) return 0U;
     }
 
     /* 最后一次迭代会先更新 q 再退出循环，因此必须对更新后的候选解再验收一次。 */
     arm_ik_forward(protocol_q, &workspace->current, workspace->joint_axis, workspace->joint_origin, &workspace->forward);
-    for (uint8_t i = 0U; i < 3U; ++i) workspace->error[i] = target_position[i] - workspace->current.position[i];
-    arm_ik_rotation_error(target_rotation, workspace->current.rotation, &workspace->error[3]);
-    workspace->position_error =
-        sqrtf(workspace->error[0] * workspace->error[0] + workspace->error[1] * workspace->error[1] + workspace->error[2] * workspace->error[2]);
-    workspace->rotation_error =
-        sqrtf(workspace->error[3] * workspace->error[3] + workspace->error[4] * workspace->error[4] + workspace->error[5] * workspace->error[5]);
+    arm_ik_pose_errors(target_position, target_rotation, &workspace->current, workspace->error, &workspace->position_error,
+                       &workspace->rotation_error);
     workspace->iterations_used = ARM_IK_MAX_ITERATIONS;
     return (workspace->position_error < ARM_IK_POSITION_TOLERANCE_M && workspace->rotation_error < ARM_IK_ROTATION_TOLERANCE_RAD) ? 1U : 0U;
 }
