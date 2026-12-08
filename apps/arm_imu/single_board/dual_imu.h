@@ -4,13 +4,22 @@
 #include "hl04.h"
 #include "imu_types.h"
 
-/** Ozone 观察用三 IMU 解算快照；业务代码优先使用 arm_dual_imu_get_state()。 */
+/**
+ * @brief Ozone 观察用三 IMU 解算快照。
+ * @note 业务代码优先使用 arm_dual_imu_get_state() 获取一致副本。
+ */
 extern volatile Arm_Dual_Imu_State_t g_arm_dual_imu_state;
 
-/** 初始化大臂 HL04、前臂 HL04、手背 BMI088 适配层、解算状态和线程。 */
+/**
+ * @brief 初始化三 IMU 适配层、姿态求解状态和工作线程。
+ * @retval 无。
+ */
 void arm_dual_imu_init(void);
 
-/** 请求在下一次三路 IMU 都有效时，把当前伸直姿势记作中立位。 */
+/**
+ * @brief 请求在下一次三路 IMU 都有效时，把当前姿态记作中立位。
+ * @retval 无。
+ */
 void arm_dual_imu_request_zero(void);
 
 /**

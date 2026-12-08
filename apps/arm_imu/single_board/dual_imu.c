@@ -21,6 +21,7 @@ typedef struct
     Arm_Dual_Imu_State_t state;
     Arm_Pose_Solver_t    pose_solver;
     uint32_t             all_ready_since_tick;
+    uint8_t              all_ready_timer_active;
     volatile uint8_t     zero_requested;
 } Arm_Dual_Imu_Context_t;
 
@@ -81,7 +82,11 @@ static void arm_dual_imu_update_zero(Arm_Dual_Imu_Context_t *context, ULONG now,
     Arm_Dual_Imu_State_t *state = &context->state;
     if (state->upper_imu_valid != 0U && state->forearm_imu_valid != 0U && state->hand_imu_valid != 0U)
     {
-        if (context->all_ready_since_tick == 0U) context->all_ready_since_tick = now;
+        if (context->all_ready_timer_active == 0U)
+        {
+            context->all_ready_since_tick = now;
+            context->all_ready_timer_active = 1U;
+        }
 #if (ARM_DUAL_IMU_AUTO_ZERO_ENABLE != 0)
         if (context->pose_solver.calibrated == 0U && (now - context->all_ready_since_tick) >= ARM_DUAL_IMU_AUTO_ZERO_DELAY_MS)
         {
@@ -90,21 +95,22 @@ static void arm_dual_imu_update_zero(Arm_Dual_Imu_Context_t *context, ULONG now,
 #endif
         if (context->zero_requested != 0U)
         {
+            /* 先消费当前请求；捕获期间若再次按键，新请求会保留到下一轮。 */
+            context->zero_requested = 0U;
             arm_pose_solver_capture_zero(&context->pose_solver, upper_raw, forearm_raw, hand_raw);
             state->ik_valid       = 0U;
             state->protocol_valid = 0U;
-            context->zero_requested = 0U;
             LOG_I("three-IMU neutral pose captured, count=%lu", (unsigned long)context->pose_solver.zero_count);
         }
     }
     else
     {
-        context->all_ready_since_tick = 0U;
+        context->all_ready_timer_active = 0U;
     }
 }
 
 /**
- * @brief 从三路最新 IMU 数据计算相对姿态、三段位置链和六轴解析逆解。
+ * @brief 从三路最新 IMU 数据计算相对姿态、三段位置链和六轴数值逆解。
  * @param context 输入输出三 IMU 上下文，保存标零请求、求解器和发布状态。
  * @retval 无。
  * @note 调用关系：由手臂 IMU 工作线程每轮调用；任一路数据超时或未校准时仅发布有效性状态，不执行位姿和逆解。
@@ -113,10 +119,10 @@ static void arm_dual_imu_calculate(Arm_Dual_Imu_Context_t *context)
 {
     Arm_Dual_Imu_State_t  *state = &context->state;
     const ULONG            now   = tx_time_get();
-    Arm_Hl04_Uart_Data_t   upper_data;
-    Arm_Hl04_Can_Data_t    forearm_data;
-    Arm_Onboard_Imu_Data_t hand_data;
-    Arm_Hl04_Stats_t       stats;
+    Arm_Hl04_Uart_Data_t   upper_data = {0};
+    Arm_Hl04_Can_Data_t    forearm_data = {0};
+    Arm_Onboard_Imu_Data_t hand_data = {0};
+    Arm_Hl04_Stats_t       stats = {0};
     float                  upper_raw[3][3];
     float                  forearm_raw[3][3];
     float                  hand_raw[3][3];
@@ -153,9 +159,18 @@ static void arm_dual_imu_calculate(Arm_Dual_Imu_Context_t *context)
 
     arm_dual_imu_update_status_led(state);
 
-    if (state->upper_imu_valid != 0U) arm_imu_math_quaternion_to_rotation(state->upper_quaternion, upper_raw);
-    if (state->forearm_imu_valid != 0U) arm_imu_math_quaternion_to_rotation(state->forearm_quaternion, forearm_raw);
-    if (state->hand_imu_valid != 0U) arm_imu_math_quaternion_to_rotation(state->hand_quaternion, hand_raw);
+    if (state->upper_imu_valid != 0U)
+        arm_imu_math_quaternion_to_rotation(state->upper_quaternion, upper_raw);
+    else
+        arm_imu_math_matrix_identity(upper_raw);
+    if (state->forearm_imu_valid != 0U)
+        arm_imu_math_quaternion_to_rotation(state->forearm_quaternion, forearm_raw);
+    else
+        arm_imu_math_matrix_identity(forearm_raw);
+    if (state->hand_imu_valid != 0U)
+        arm_imu_math_quaternion_to_rotation(state->hand_quaternion, hand_raw);
+    else
+        arm_imu_math_matrix_identity(hand_raw);
     arm_dual_imu_update_zero(context, now, upper_raw, forearm_raw, hand_raw);
 
     state->calibrated = context->pose_solver.calibrated;
@@ -223,12 +238,14 @@ void arm_dual_imu_init(void)
 }
 
 /**
- * @brief 请求在下一次三路 IMU 均有效时捕获当前姿态为伸直中立零位。
- * @param 无。
+ * @brief 请求在下一次三路数据同时有效时重新捕获软件零位。
  * @retval 无。
- * @note 调用关系：由按键回调或其他 APP 调用；这里只置请求标志，实际矩阵更新在三 IMU 工作线程中完成。
+ * @note 该函数可由外部中断调用，只写一个字节请求标志，不执行浮点矩阵运算。
  */
-void arm_dual_imu_request_zero(void) { g_arm_dual_imu_context.zero_requested = 1U; }
+void arm_dual_imu_request_zero(void)
+{
+    g_arm_dual_imu_context.zero_requested = 1U;
+}
 
 /**
  * @brief 获取一致的三 IMU 解算状态快照。

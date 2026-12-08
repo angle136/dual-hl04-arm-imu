@@ -25,6 +25,7 @@
 #define ARM_HL04_READ_BUFFER_SIZE 128U
 #define ARM_HL04_PROBE_LINE_SIZE   80U
 #define ARM_HL04_CAN_FILTER_BANK  14U
+#define ARM_HL04_CAN_FIFO_DEPTH    3U
 
 typedef enum
 {
@@ -305,6 +306,9 @@ static uint8_t arm_hl04_decode_frame(Arm_Hl04_Parser_t *parser, Arm_Hl04_Uart_Da
         parser->frame_error_count++;
         return 0U;
     }
+    /* 后续姿态矩阵直接使用该快照；保存归一化值，避免 Ozone/调试端看到
+     * 与有效性判断不一致的非单位四元数。 */
+    memcpy(data->quaternion, normalized, sizeof(data->quaternion));
 
     parser->packet_count++;
     data->packet_count      = parser->packet_count;
@@ -432,6 +436,7 @@ static void arm_hl04_can_decode(Arm_Hl04_Context_t *context, uint32_t can_id, co
         arm_hl04_can_publish(&data);
         return;
     }
+    memcpy(data.quaternion, normalized, sizeof(data.quaternion));
 
     data.frame_error_count = context->forearm_frame_error_count;
     data.frame_valid       = 1U;
@@ -476,9 +481,11 @@ static uint8_t arm_hl04_can_init(void)
 static void arm_hl04_can_poll(Arm_Hl04_Context_t *context)
 {
     CAN_HandleTypeDef *const can = BSP_CAN_HANDLE2;
+    uint8_t                  processed = 0U;
 
-    while (HAL_CAN_GetRxFifoFillLevel(can, CAN_RX_FIFO0) > 0U)
+    while (processed < ARM_HL04_CAN_FIFO_DEPTH && HAL_CAN_GetRxFifoFillLevel(can, CAN_RX_FIFO0) > 0U)
     {
+        processed++;
         CAN_RxHeaderTypeDef rx_header;
         uint8_t             rx_data[ARM_HL04_CAN_RAW_FRAME_SIZE];
         if (HAL_CAN_GetRxMessage(can, CAN_RX_FIFO0, &rx_header, rx_data) != HAL_OK)
@@ -751,7 +758,7 @@ void arm_hl04_poll(void)
             g_arm_hl04_context.uart_probe_tick = tx_time_get() + ARM_DUAL_IMU_UART_PROBE_GAP_MS;
             g_arm_hl04_context.uart_probe_capture_until = tx_time_get() + 2000U;
         }
-        else if (tx_time_get() >= g_arm_hl04_context.uart_probe_tick)
+        else if ((int32_t)(tx_time_get() - g_arm_hl04_context.uart_probe_tick) >= 0)
         {
             (void)arm_hl04_uart_probe_command("LOG COMCONFIG", "LOG COMCONFIG");
             g_arm_hl04_context.uart_probe_stage = 2U;

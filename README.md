@@ -30,6 +30,8 @@ tools/matlab_arm_pose/        三 IMU 姿态与 RPY 曲线
 tools/matlab_imu_raw_pose/    四点三连杆原坐标视图
 ```
 
+第一次阅读固件建议从 [ARM_IMU_LEARNING.md](ARM_IMU_LEARNING.md) 开始；该文档按调用链解释传感器快照、标零、三段位置、URDF IK 和 RTT 数据协议。
+
 ## 构建
 
 默认目标已经设为 `ROBOT=arm_imu`、`BOARD=single`。从 `board/dji_c` 配置：

@@ -69,6 +69,7 @@ void arm_onboard_imu_poll(void)
 
     float normalized[4];
     if (arm_imu_math_normalize_quaternion(data.quaternion, normalized) == 0U) return;
+    memcpy(data.quaternion, normalized, sizeof(data.quaternion));
 
     g_hand_last_ins_dwt_count = dwt_count_after;
     data.last_update_tick     = tx_time_get();

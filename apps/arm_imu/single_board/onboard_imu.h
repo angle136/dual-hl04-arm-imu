@@ -3,7 +3,9 @@
 
 #include <stdint.h>
 
-/** 主控板手背 BMI088/INS 最近姿态，供业务和 Ozone 观察。 */
+/**
+ * @brief 主控板手背 BMI088/INS 最近姿态，供业务和 Ozone 观察。
+ */
 typedef struct
 {
     uint32_t sequence;
@@ -25,13 +27,24 @@ typedef struct
 /** Ozone 观察变量：手背 BMI088 经 INS 融合后的最新姿态。 */
 extern volatile Arm_Onboard_Imu_Data_t g_hand_bmi088_data;
 
-/** 清空手背 BMI088 适配层状态。BMI088/INS 本体由模块层初始化。 */
+/**
+ * @brief 清空手背 BMI088 适配层状态。
+ * @retval 无。
+ * @note BMI088/INS 本体由模块层初始化。
+ */
 void arm_onboard_imu_init(void);
 
-/** 从模块层 INS 抓取一个最新姿态快照并更新时间统计。 */
+/**
+ * @brief 从模块层 INS 抓取一个最新姿态快照。
+ * @retval 无。
+ */
 void arm_onboard_imu_poll(void);
 
-/** 获取一致的手背 BMI088/INS 姿态快照。 */
+/**
+ * @brief 获取一致的手背 BMI088/INS 姿态快照。
+ * @param data 输出快照。
+ * @return 1 表示成功，0 表示参数无效或快照持续变化。
+ */
 uint8_t arm_onboard_imu_get(Arm_Onboard_Imu_Data_t *data);
 
 #endif /* _ARM_ONBOARD_IMU_H_ */
