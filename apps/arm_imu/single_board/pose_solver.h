@@ -5,7 +5,7 @@
 #include "arm_ik.h"
 
 /**
- * @brief 三 IMU 零位矩阵、节拍控制和真实 URDF 六轴逆解状态。
+ * @brief 三 IMU 零位矩阵、节拍控制和新机械臂 URDF 七轴逆解状态。
  */
 typedef struct
 {
@@ -37,7 +37,7 @@ void arm_pose_solver_init(Arm_Pose_Solver_t *solver);
 void arm_pose_solver_capture_zero(Arm_Pose_Solver_t *solver, const float upper_raw[3][3], const float forearm_raw[3][3], const float hand_raw[3][3]);
 
 /**
- * @brief 计算相对旋转、三段位置链并按周期执行 URDF 六轴 IK。
+ * @brief 计算相对旋转、三段位置链并按周期执行 URDF 七轴 IK。
  * @param solver 输入输出求解器上下文。
  * @param upper_raw 大臂原始旋转矩阵。
  * @param forearm_raw 前臂原始旋转矩阵。

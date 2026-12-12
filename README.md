@@ -13,9 +13,9 @@ STM32F407 + ThreadX 三 IMU 三段手臂姿态采集与机械臂位姿解算工�
 - 手动标零：板载 KEY（PA0）；
 - J-Link RTT Channel 0：普通日志；
 - J-Link RTT Channel 2：`ARMPOSE` 文本姿态；
-- J-Link RTT Channel 1：兼容机械臂板间协议的 36 字节六轴逆解帧。
+- J-Link RTT Channel 1：兼容机械臂板间协议的 40 字节七轴逆解帧，包含独立 uint32 状态位。
 
-本 APP 不初始化或控制电机。两只 HL04 与 BMI088 的姿态、三段位置链和六轴解析逆解均用于观测、调试和后续集成。
+本 APP 不初始化或控制电机。两只 HL04 与 BMI088 构成三段位置链，以手部点和完整手背姿态驱动新机械臂 J7 旋转中心位姿，使用七轴雅可比阻尼最小二乘逆解。零位、方向、MATLAB 入口及验证边界见 [七轴解算说明](apps/arm_imu/SEVEN_AXIS_IK.md)。
 
 ## 目录
 

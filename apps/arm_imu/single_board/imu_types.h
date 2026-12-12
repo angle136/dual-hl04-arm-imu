@@ -3,14 +3,14 @@
 
 #include <stdint.h>
 
-#define ARM_DUAL_IMU_IK_DOF 6U
+#define ARM_DUAL_IMU_IK_DOF 6U /* 仅用于 legacy_ik 与旧六轴诊断字段，当前求解使用 PROTOCOL_DOF。 */
 #define ARM_DUAL_IMU_PROTOCOL_DOF 7U
 
 /**
  * @brief 三 IMU 人体手臂映射结果。
  *
- * @note target_position_m / target_rotation 是机械臂末端目标位姿。
- * @note protocol_joint_target_rad 严格使用 arm_small_machine 的 J1~J7 协议角契约。
+ * @note target_position_m / target_rotation 是三连杆手部位姿；robot_target_position_m 是零位对齐后的 J7 中心目标。
+ * @note protocol_joint_target_rad 对应 new_arm 标定零位和 J1/J4/J5/J7 取反约定，单位 rad。
  */
 typedef struct
 {
@@ -22,6 +22,7 @@ typedef struct
     uint8_t  calibrated;
     uint8_t  pose_valid;
     uint8_t  ik_valid;
+    uint8_t  ik_converged; /* 实际输出达到 5 mm / 0.025 rad；ik_valid 也允许误差下降的未收敛跟踪步。 */
     uint8_t  protocol_valid;
     uint32_t zero_count;
     uint32_t upper_last_rx_tick;
@@ -46,7 +47,7 @@ typedef struct
     float    legacy_joint_target_rad[ARM_DUAL_IMU_IK_DOF]; /* compatibility mirror of protocol J1~J6 */
     float    raw_joint_target_rad[ARM_DUAL_IMU_PROTOCOL_DOF];
     float    protocol_joint_target_rad[ARM_DUAL_IMU_PROTOCOL_DOF];
-    float    wrist_pitch_rad;
+    float    wrist_pitch_rad; /* 兼容旧观察变量名，现在是七轴联合逆解的 J7，不再独立取 pitch。 */
     float    ik_position_error_m;
     float    ik_rotation_error_rad;
     float    ik_position_scale;

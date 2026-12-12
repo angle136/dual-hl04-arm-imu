@@ -18,7 +18,7 @@ set(ARM_DUAL_IMU_CAN_RX_ID          0x488)
 set(ARM_DUAL_IMU_CAN_PRESCALER      6)
 set(ARM_DUAL_IMU_TASK_STACK_SIZE    2048)
 set(ARM_DUAL_IMU_TASK_PRIORITY      11)
-# 数值 IK 固定 50 Hz；实机大姿态样本需要 17 次收敛，保留少量余量设为 20 次。
+# 七轴数值 IK 目标 50 Hz；每次最多 20 次迭代，不追加多初值重试，实机耗时待验证。
 set(ARM_DUAL_IMU_IK_PERIOD_MS       20)
 set(ARM_DUAL_IMU_IK_MAX_ITERATIONS  20)
 set(ARM_DUAL_IMU_READ_TIMEOUT_MS    2)

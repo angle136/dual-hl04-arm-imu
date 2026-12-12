@@ -7,56 +7,64 @@
 #include <string.h>
 
 #define ARM_IK_PI                     3.14159265358979323846f
-#define ARM_IK_TWO_PI                 (2.0f * ARM_IK_PI)
-#define ARM_IK_JOINT_COUNT            6U
+#define ARM_IK_JOINT_COUNT            ARM_DUAL_IMU_PROTOCOL_DOF
 #define ARM_IK_MAX_ITERATIONS         ARM_DUAL_IMU_IK_MAX_ITERATIONS
 #define ARM_IK_DAMPING_MIN            0.025f
 #define ARM_IK_DAMPING_MAX            0.35f
-#define ARM_IK_POSITION_WEIGHT        5.0f /* inverse of the approximate 0.20 m arm scale */
+#define ARM_IK_POSITION_WEIGHT        20.0f /* 1 cm position error costs as much as 0.20 rad orientation error */
 #define ARM_IK_ROTATION_WEIGHT        1.0f
 #define ARM_IK_LINE_SEARCH_STEPS      4U
 #define ARM_IK_MAX_STEP_RAD           0.20f
 #define ARM_IK_MAX_OUTPUT_DELTA_RAD   0.10f
-#define ARM_IK_POSITION_TOLERANCE_M   0.015f
+#define ARM_IK_POSITION_TOLERANCE_M   0.005f
 #define ARM_IK_ROTATION_TOLERANCE_RAD 0.025f
-#define ARM_IK_J7_ZERO_RAW_RAD        0.066f
 
-/* Protocol-space limits copied from arm_small_machine's board-link command
- * contract.  The remote arm still has its own motor safety backstop; this
- * APP must never send a command outside the explicit board-link range. */
-static const float g_protocol_joint_min[ARM_DUAL_IMU_PROTOCOL_DOF] = {-6.2831853f, -1.90f, -3.20f, -6.2831853f, -2.10f, -6.2831853f, -2.00f};
-static const float g_protocol_joint_max[ARM_DUAL_IMU_PROTOCOL_DOF] = {6.2831853f, 1.80f, 3.00f, 6.2831853f, 2.70f, 6.2831853f, 2.00f};
+/* Protocol q is relative to the new arm's calibrated real zero. These signs
+ * match the MATLAB viewer's current J1/J4/J5/J7 direction calibration:
+ * q_urdf = q_zero + direction * q_protocol. */
+static const float g_urdf_direction[ARM_IK_JOINT_COUNT] = {-1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f};
+static const float g_urdf_zero_offset[ARM_IK_JOINT_COUNT] = {
+    -0.55690f, 1.65077f, 0.08600f, -0.31717f, -0.15131f, -0.10472f, -0.56549f};
 
-/* map_arm_configuration.m: URDF q = direction * protocol_q + zero_offset. */
-static const float g_urdf_direction[ARM_DUAL_IMU_PROTOCOL_DOF]   = {-1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 1.0f, 1.0f};
-static const float g_urdf_zero_offset[ARM_DUAL_IMU_PROTOCOL_DOF] = {0.0f, -1.278566f, -2.918680f, 3.110406f, -0.031736f, -0.000452f, -1.100000f};
+/* New-arm URDF link_002_joint through link_008_joint, in metres/radians.
+ * Protocol limits are intersected with both the URDF ranges and the existing
+ * board-link safety envelope. */
+static const float g_protocol_joint_min[ARM_IK_JOINT_COUNT] = {-3.698492f, -1.900000f, -2.180395f, -3.458762f, -2.100000f, -2.338741f, -2.000000f};
+static const float g_protocol_joint_max[ARM_IK_JOINT_COUNT] = {2.584692f, 1.800000f, 3.000000f, 2.824422f, 2.414324f, 2.897246f, 2.000000f};
 
-/* 由真实 URDF 正解选出的水平参考分支。主连杆沿 +Z 水平，J3 保留轻微
- * 弯曲以避开实机 J3 下限，后三轴补偿该弯曲带来的末端姿态变化。 */
-static const float g_horizontal_reference_protocol[ARM_IK_JOINT_COUNT] = {0.0f, 1.66f, 0.25f, -0.23f, -0.16f, 0.23f};
-
-/* 原姿态工具采用人体 +X 向前、+Z 向上（故 +Y 向左）；机械臂基座
- * 采用 +Y 向上，水平参考臂沿 +Z。保持右手系的轴置换为：
- * human +X -> robot +Z, human +Y -> robot +X, human +Z -> robot +Y。 */
+/* The three-rod viewer and new-arm viewer use +X forward, +Y left, +Z up. */
 static const float g_human_to_robot_local[3][3] = {
+    {1.0f, 0.0f, 0.0f},
     {0.0f, 1.0f, 0.0f},
     {0.0f, 0.0f, 1.0f},
-    {1.0f, 0.0f, 0.0f},
 };
 
-/* robot_dynamics.urdf joints link_002_joint through link_007_joint. */
+/* New arm URDF revolute joint origins link_002_joint through link_008_joint. */
 static const float g_joint_origin_xyz[ARM_IK_JOINT_COUNT][3] = {
-    {-0.000008662165f, 0.025000001f, 0.00002769516f}, {0.036069598f, 0.026573411f, -0.063260000f},  {0.062312248f, 0.19425031f, -0.0060000001f},
-    {-0.0027078612f, 0.041912617f, -0.053000000f},    {0.020706928f, -0.010234868f, -0.078586752f}, {-0.0092938797f, -0.034467356f, 0.022003512f},
+    {0.0f, 0.0f, -0.03325f},
+    {-0.040494838f, 0.016803873f, -0.05826f},
+    {0.20330127f, -0.016869924f, -0.0384f},
+    {0.089584376f, -0.014304785f, -0.0074000002f},
+    {0.034566566f, 0.020912018f, -0.031080723f},
+    {0.083842658f, 0.041384281f, -0.0114f},
+    {-0.045071787f, 0.016508606f, 0.0796f},
 };
 
 static const float g_joint_origin_rpy[ARM_IK_JOINT_COUNT][3] = {
-    {1.5707963f, 0.0f, 0.0f},
-    {0.0f, 1.5707963f, 3.1389782f},
+    {0.0f, 0.0f, 0.0f},
+    {-1.5707963f, 0.0f, 0.52359878f},
+    {0.0f, 0.0f, 0.0f},
+    {-1.5707963f, 1.3041853f, 1.4124536f},
+    {-1.5707963f, 1.2668f, -1.0267244f},
     {-3.1415927f, 0.0f, 0.0f},
-    {1.5707929f, -1.5706278f, 0.064521089f},
-    {1.5707963f, -0.065249392f, -1.7207424f},
-    {-1.5707963f, 1.4208503f, 3.0763433f},
+    {-1.5707963f, 0.96336321f, 1.2196981f},
+};
+
+/* MATLAB viewer's fixed Rx(pi) mount: source CAD -Z becomes viewer +Z. */
+static const float g_urdf_to_viewer_rotation[3][3] = {
+    {1.0f, 0.0f, 0.0f},
+    {0.0f, -1.0f, 0.0f},
+    {0.0f, 0.0f, -1.0f},
 };
 
 typedef struct
@@ -82,16 +90,14 @@ typedef struct
     float                      relative_rotation[3][3];
     float                      mapped_relative_rotation[3][3];
     float                      local_map_transpose[3][3];
-    float                      provisional_position_rotation[3][3];
-    float                      position_alignment_rotation[3][3];
     float                      position_delta[3];
     float                      mapped_delta[3];
     float                      solution[ARM_IK_JOINT_COUNT];
     float                      error[6];
     float                      jacobian[6][ARM_IK_JOINT_COUNT];
-    float                      normal[6][6];
-    float                      rhs[6];
-    float                      step[6];
+    float                      normal[ARM_IK_JOINT_COUNT][ARM_IK_JOINT_COUNT];
+    float                      rhs[ARM_IK_JOINT_COUNT];
+    float                      step[ARM_IK_JOINT_COUNT];
     float                      trial_solution[ARM_IK_JOINT_COUNT];
     Arm_IK_Forward_Workspace_t trial_forward;
     float                      trial_error[6];
@@ -99,6 +105,7 @@ typedef struct
     float                      trial_rotation_error;
     float                      position_error;
     float                      rotation_error;
+    float                      initial_cost;
     uint8_t                    iterations_used;
     float                      candidate_protocol[ARM_DUAL_IMU_PROTOCOL_DOF];
     float                      candidate_raw[ARM_DUAL_IMU_PROTOCOL_DOF];
@@ -112,19 +119,6 @@ static float              g_joint_origin_rotation[ARM_IK_JOINT_COUNT][3][3];
 static uint8_t            g_arm_ik_model_ready;
 
 /**
- * @brief 将角度展开到最接近参考角的等价 2pi 分支。
- * @param angle 输入角度，单位 rad。
- * @param reference 连续角参考值，单位 rad。
- * @return 展开后的角度，单位 rad。
- */
-static float arm_ik_unwrap_near(float angle, float reference)
-{
-    while ((angle - reference) > ARM_IK_PI) angle -= ARM_IK_TWO_PI;
-    while ((angle - reference) < -ARM_IK_PI) angle += ARM_IK_TWO_PI;
-    return angle;
-}
-
-/**
  * @brief 将协议关节角限制在板间协议允许范围内。
  * @param joint 零基关节索引，范围为 0 至 6。
  * @param angle 输入协议角，单位 rad。
@@ -136,39 +130,6 @@ static float arm_ik_clamp_protocol_joint(uint8_t joint, float angle)
     if (angle < g_protocol_joint_min[joint]) return g_protocol_joint_min[joint];
     if (angle > g_protocol_joint_max[joint]) return g_protocol_joint_max[joint];
     return angle;
-}
-
-/**
- * @brief 生成指定的回退 IK 初值分支。
- * @param variant 分支编号，1 至 4。
- * @param seed 输出前六轴协议角，单位 rad。
- * @retval 无。
- * @note 正常运行优先延续上一帧分支；仅前一分支失败时尝试这些静态初值。
- */
-static void arm_ik_seed_variant(uint8_t variant, float seed[ARM_IK_JOINT_COUNT])
-{
-    memcpy(seed, g_horizontal_reference_protocol, sizeof(g_horizontal_reference_protocol));
-    if (variant == 2U)
-    {
-        seed[1] = 0.15f;
-        seed[2] = 1.20f;
-        seed[3] = -0.70f;
-    }
-    else if (variant == 3U)
-    {
-        seed[1] = 1.20f;
-        seed[2] = 0.65f;
-        seed[3] = -0.55f;
-    }
-    else if (variant == 4U)
-    {
-        seed[0] = -1.40f;
-        seed[1] = 0.50f;
-        seed[2] = 1.55f;
-        seed[3] = -0.90f;
-    }
-
-    for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint) seed[joint] = arm_ik_clamp_protocol_joint(joint, seed[joint]);
 }
 
 /**
@@ -224,11 +185,11 @@ static float arm_ik_cost(const float error[6])
  * @return 限幅后的阻尼系数。
  * @note 这是适合 MCU 的轻量近似，不等价于奇异值分解得到的条件数。
  */
-static float arm_ik_adaptive_damping(const float normal[6][6])
+static float arm_ik_adaptive_damping(const float normal[ARM_IK_JOINT_COUNT][ARM_IK_JOINT_COUNT])
 {
     float maximum = 0.0f;
     float minimum = 1.0e30f;
-    for (uint8_t i = 0U; i < 6U; ++i)
+    for (uint8_t i = 0U; i < ARM_IK_JOINT_COUNT; ++i)
     {
         const float diagonal = normal[i][i];
         if (diagonal > maximum) maximum = diagonal;
@@ -243,110 +204,6 @@ static float arm_ik_adaptive_damping(const float normal[6][6])
     condition_proxy        = arm_imu_math_clampf(condition_proxy, 1.0f, 40.0f);
     const float damping     = ARM_IK_DAMPING_MIN * (1.0f + 0.18f * condition_proxy);
     return arm_imu_math_clampf(damping, ARM_IK_DAMPING_MIN, ARM_IK_DAMPING_MAX);
-}
-
-/**
- * @brief 计算两个三维向量的叉积。
- * @param left 左操作数。
- * @param right 右操作数。
- * @param output 输出叉积；不得与输入区域重叠。
- * @retval 无。
- */
-static void arm_ik_vector_cross(const float left[3], const float right[3], float output[3])
-{
-    output[0] = left[1] * right[2] - left[2] * right[1];
-    output[1] = left[2] * right[0] - left[0] * right[2];
-    output[2] = left[0] * right[1] - left[1] * right[0];
-}
-
-/**
- * @brief 生成把单位向量 from 旋转到单位向量 to 的最小旋转矩阵。
- * @param from 输入起始单位向量。
- * @param to 输入目标单位向量。
- * @param rotation 输出 3x3 右手旋转矩阵。
- * @retval 无。
- * @note 反向共线时选择一个与 from 不平行的坐标基构造 180 度旋转。
- */
-static void arm_ik_vector_alignment(const float from[3], const float to[3], float rotation[3][3])
-{
-    float cross[3];
-    arm_ik_vector_cross(from, to, cross);
-    const float sine_squared = cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2];
-    const float cosine       = arm_imu_math_clampf(from[0] * to[0] + from[1] * to[1] + from[2] * to[2], -1.0f, 1.0f);
-    arm_imu_math_matrix_identity(rotation);
-
-    if (sine_squared < 1.0e-8f)
-    {
-        if (cosine > 0.0f) return;
-
-        float basis[3] = {1.0f, 0.0f, 0.0f};
-        if (fabsf(from[0]) > 0.8f)
-        {
-            basis[0] = 0.0f;
-            basis[1] = 1.0f;
-        }
-        float axis[3];
-        arm_ik_vector_cross(from, basis, axis);
-        const float inverse_norm = 1.0f / arm_ik_vector_norm(axis);
-        for (uint8_t i = 0U; i < 3U; ++i) axis[i] *= inverse_norm;
-        for (uint8_t row = 0U; row < 3U; ++row)
-            for (uint8_t column = 0U; column < 3U; ++column)
-                rotation[row][column] = 2.0f * axis[row] * axis[column] - (row == column ? 1.0f : 0.0f);
-        return;
-    }
-
-    const float factor = (1.0f - cosine) / sine_squared;
-    const float skew[3][3] = {
-        {0.0f, -cross[2], cross[1]},
-        {cross[2], 0.0f, -cross[0]},
-        {-cross[1], cross[0], 0.0f},
-    };
-    float skew_squared[3][3];
-    arm_imu_math_matrix_multiply(skew, skew, skew_squared);
-    for (uint8_t row = 0U; row < 3U; ++row)
-        for (uint8_t column = 0U; column < 3U; ++column)
-            rotation[row][column] += skew[row][column] + factor * skew_squared[row][column];
-}
-
-/**
- * @brief 根据当前标零人体臂展建立人体位置到机器人基座的位置映射。
- * @param context 输入输出 IK 上下文，接收旋转映射和长度比例。
- * @param neutral_position 当前标零腕部位置，单位 m。
- * @param workspace 静态 IK 工作区，用于临时矩阵。
- * @retval 无。
- */
-static void arm_ik_prepare_position_map(Arm_Ik_Context_t *context, const float neutral_position[3], Arm_IK_Workspace_t *workspace)
-{
-    const float human_reach = arm_ik_vector_norm(neutral_position);
-    float       robot_neutral_vector[3];
-    for (uint8_t i = 0U; i < 3U; ++i)
-        robot_neutral_vector[i] = context->reference_robot_position[i] - context->robot_shoulder_position[i];
-    const float robot_reach = arm_ik_vector_norm(robot_neutral_vector);
-
-    /* 位置向量位于基座坐标系，只应用人体到机器人基座的轴置换。末端
-     * 参考姿态不能混入这里，否则水平参考会额外翻转人体竖直轴。 */
-    memcpy(workspace->provisional_position_rotation, g_human_to_robot_local, sizeof(workspace->provisional_position_rotation));
-    if (human_reach < 1.0e-5f || robot_reach < 1.0e-5f)
-    {
-        memcpy(context->human_to_robot_position_rotation, workspace->provisional_position_rotation,
-               sizeof(context->human_to_robot_position_rotation));
-        context->position_scale = 1.0f;
-        return;
-    }
-
-    float human_neutral_unit[3];
-    float mapped_neutral_unit[3];
-    float robot_neutral_unit[3];
-    for (uint8_t i = 0U; i < 3U; ++i)
-    {
-        human_neutral_unit[i] = neutral_position[i] / human_reach;
-        robot_neutral_unit[i] = robot_neutral_vector[i] / robot_reach;
-    }
-    arm_imu_math_matrix_vector(workspace->provisional_position_rotation, human_neutral_unit, mapped_neutral_unit);
-    arm_ik_vector_alignment(mapped_neutral_unit, robot_neutral_unit, workspace->position_alignment_rotation);
-    arm_imu_math_matrix_multiply(workspace->position_alignment_rotation, workspace->provisional_position_rotation,
-                                 context->human_to_robot_position_rotation);
-    context->position_scale = robot_reach / human_reach;
 }
 
 /**
@@ -389,9 +246,9 @@ static void arm_ik_prepare_model(void)
 }
 
 /**
- * @brief 根据协议角执行前六轴 URDF 链的正运动学。
- * @param protocol_q 输入前六轴协议角，单位 rad。
- * @param end_pose 输出末端位置和旋转。
+ * @brief 根据七轴协议角执行新机械臂 URDF 链的正运动学。
+ * @param protocol_q 输入 J1~J7 相对标定零位的协议角，单位 rad。
+ * @param end_pose 输出 J7 旋转中心位置和 J7 坐标系旋转。
  * @param joint_axis 输出各关节在基座系中的旋转轴。
  * @param joint_origin 输出各关节在基座系中的原点位置。
  * @param workspace 输入输出正运动学临时工作区。
@@ -403,7 +260,7 @@ static void arm_ik_forward(const float protocol_q[ARM_IK_JOINT_COUNT], Arm_IK_Po
 {
     arm_ik_prepare_model();
     memset(&workspace->current, 0, sizeof(workspace->current));
-    arm_imu_math_matrix_identity(workspace->current.rotation);
+    memcpy(workspace->current.rotation, g_urdf_to_viewer_rotation, sizeof(g_urdf_to_viewer_rotation));
 
     for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint)
     {
@@ -418,6 +275,9 @@ static void arm_ik_forward(const float protocol_q[ARM_IK_JOINT_COUNT], Arm_IK_Po
         arm_imu_math_matrix_multiply(workspace->origin_pose_rotation, workspace->joint_rotation, workspace->current.rotation);
         memcpy(workspace->current.position, joint_origin[joint], sizeof(workspace->current.position));
     }
+    /* The terminal position is joint_origin[6], i.e. the J7 rotation center.
+     * Do not add the link_008/tool geometry offset to the target point. */
+    memcpy(workspace->current.position, joint_origin[ARM_IK_JOINT_COUNT - 1U], sizeof(workspace->current.position));
     *end_pose = workspace->current;
 }
 
@@ -459,7 +319,10 @@ static void arm_ik_rotation_error(const float target[3][3], const float actual[3
         const float vector_norm = arm_ik_vector_norm(vector);
         if (vector_norm > 1.0e-6f)
         {
-            const float scale = angle / vector_norm;
+            const float skew_dot = vector[0] * (delta[2][1] - delta[1][2]) +
+                                   vector[1] * (delta[0][2] - delta[2][0]) +
+                                   vector[2] * (delta[1][0] - delta[0][1]);
+            const float scale = (skew_dot < 0.0f ? -angle : angle) / vector_norm;
             for (uint8_t i = 0U; i < 3U; ++i) error[i] = scale * vector[i];
             return;
         }
@@ -472,25 +335,26 @@ static void arm_ik_rotation_error(const float target[3][3], const float actual[3
 }
 
 /**
- * @brief 使用带部分选主元的高斯消元求解 6x6 线性方程组。
+ * @brief 使用带部分选主元的高斯消元求解七关节 DLS 正规方程。
  * @param matrix 输入输出系数矩阵，求解过程中会被覆盖。
  * @param vector 输入输出右端向量，求解过程中会被覆盖。
  * @param solution 输出解向量。
  * @return 1 表示求解成功，0 表示主元过小、矩阵不可稳定求解。
  */
-static uint8_t arm_ik_solve_linear_6(float matrix[6][6], float vector[6], float solution[6])
+static uint8_t arm_ik_solve_linear_7(float matrix[ARM_IK_JOINT_COUNT][ARM_IK_JOINT_COUNT], float vector[ARM_IK_JOINT_COUNT],
+                                     float solution[ARM_IK_JOINT_COUNT])
 {
-    for (uint8_t pivot = 0U; pivot < 6U; ++pivot)
+    for (uint8_t pivot = 0U; pivot < ARM_IK_JOINT_COUNT; ++pivot)
     {
         uint8_t best = pivot;
-        for (uint8_t row = (uint8_t)(pivot + 1U); row < 6U; ++row)
+        for (uint8_t row = (uint8_t)(pivot + 1U); row < ARM_IK_JOINT_COUNT; ++row)
         {
             if (fabsf(matrix[row][pivot]) > fabsf(matrix[best][pivot])) best = row;
         }
         if (fabsf(matrix[best][pivot]) < 1.0e-8f) return 0U;
         if (best != pivot)
         {
-            for (uint8_t column = pivot; column < 6U; ++column)
+            for (uint8_t column = pivot; column < ARM_IK_JOINT_COUNT; ++column)
             {
                 const float temp      = matrix[pivot][column];
                 matrix[pivot][column] = matrix[best][column];
@@ -502,17 +366,18 @@ static uint8_t arm_ik_solve_linear_6(float matrix[6][6], float vector[6], float 
         }
 
         const float inverse_pivot = 1.0f / matrix[pivot][pivot];
-        for (uint8_t column = pivot; column < 6U; ++column) matrix[pivot][column] *= inverse_pivot;
+        for (uint8_t column = pivot; column < ARM_IK_JOINT_COUNT; ++column) matrix[pivot][column] *= inverse_pivot;
         vector[pivot] *= inverse_pivot;
-        for (uint8_t row = 0U; row < 6U; ++row)
+        for (uint8_t row = 0U; row < ARM_IK_JOINT_COUNT; ++row)
         {
             if (row == pivot) continue;
             const float factor = matrix[row][pivot];
-            for (uint8_t column = pivot; column < 6U; ++column) matrix[row][column] -= factor * matrix[pivot][column];
+            for (uint8_t column = pivot; column < ARM_IK_JOINT_COUNT; ++column)
+                matrix[row][column] -= factor * matrix[pivot][column];
             vector[row] -= factor * vector[pivot];
         }
     }
-    memcpy(solution, vector, sizeof(float) * 6U);
+    memcpy(solution, vector, sizeof(float) * ARM_IK_JOINT_COUNT);
     return 1U;
 }
 
@@ -520,7 +385,7 @@ static uint8_t arm_ik_solve_linear_6(float matrix[6][6], float vector[6], float 
  * @brief 从给定协议角初值迭代求解目标位姿。
  * @param target_position 目标位置，单位 m。
  * @param target_rotation 目标旋转矩阵。
- * @param protocol_q 输入输出前六轴协议角，单位 rad。
+ * @param protocol_q 输入输出七轴协议角，单位 rad。
  * @param workspace 静态 IK 工作区，保存雅可比、正规方程和回溯试算数据。
  * @return 1 表示误差满足阈值，0 表示线性方程失败、误差不再下降或达到迭代上限。
  * @note 每个更新步都经过有限次回溯，只有加权任务误差下降时才提交到 protocol_q。
@@ -534,8 +399,11 @@ static uint8_t arm_ik_iterative_solve(const float target_position[3], const floa
         arm_ik_forward(protocol_q, &workspace->current, workspace->joint_axis, workspace->joint_origin, &workspace->forward);
         arm_ik_pose_errors(target_position, target_rotation, &workspace->current, workspace->error, &workspace->position_error,
                            &workspace->rotation_error);
+        if (iteration == 0U) workspace->initial_cost = arm_ik_cost(workspace->error);
         workspace->iterations_used = iteration;
         if (workspace->position_error < ARM_IK_POSITION_TOLERANCE_M && workspace->rotation_error < ARM_IK_ROTATION_TOLERANCE_RAD) return 1U;
+        /* Count a DLS attempt even when its linear solve or line search fails. */
+        workspace->iterations_used = (uint8_t)(iteration + 1U);
 
         for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint)
         {
@@ -556,9 +424,9 @@ static uint8_t arm_ik_iterative_solve(const float target_position[3], const floa
 
         memset(workspace->normal, 0, sizeof(workspace->normal));
         memset(workspace->rhs, 0, sizeof(workspace->rhs));
-        for (uint8_t row = 0U; row < 6U; ++row)
+        for (uint8_t row = 0U; row < ARM_IK_JOINT_COUNT; ++row)
         {
-            for (uint8_t column = 0U; column < 6U; ++column)
+            for (uint8_t column = 0U; column < ARM_IK_JOINT_COUNT; ++column)
             {
                 for (uint8_t axis = 0U; axis < 3U; ++axis)
                     workspace->normal[row][column] += ARM_IK_POSITION_WEIGHT * ARM_IK_POSITION_WEIGHT *
@@ -576,16 +444,21 @@ static uint8_t arm_ik_iterative_solve(const float target_position[3], const floa
         const float damping = arm_ik_adaptive_damping(workspace->normal);
         for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint) workspace->normal[joint][joint] += damping * damping;
 
-        if (arm_ik_solve_linear_6(workspace->normal, workspace->rhs, workspace->step) == 0U) return 0U;
+        if (arm_ik_solve_linear_7(workspace->normal, workspace->rhs, workspace->step) == 0U) return 0U;
         const float current_cost = arm_ik_cost(workspace->error);
+        float maximum_step = ARM_IK_MAX_STEP_RAD;
+        for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint)
+        {
+            if (!isfinite(workspace->step[joint])) return 0U;
+            if (fabsf(workspace->step[joint]) > maximum_step) maximum_step = fabsf(workspace->step[joint]);
+        }
         uint8_t accepted = 0U;
         for (uint8_t backtrack = 0U; backtrack < ARM_IK_LINE_SEARCH_STEPS; ++backtrack)
         {
-            const float scale = 1.0f / (float)(1U << backtrack);
+            const float scale = (ARM_IK_MAX_STEP_RAD / maximum_step) / (float)(1U << backtrack);
             for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint)
             {
-                const float bounded_step = arm_imu_math_clampf(workspace->step[joint], -ARM_IK_MAX_STEP_RAD, ARM_IK_MAX_STEP_RAD);
-                workspace->trial_solution[joint] = arm_ik_clamp_protocol_joint(joint, protocol_q[joint] + scale * bounded_step);
+                workspace->trial_solution[joint] = arm_ik_clamp_protocol_joint(joint, protocol_q[joint] + scale * workspace->step[joint]);
             }
             arm_ik_forward(workspace->trial_solution, &workspace->trial_forward.current, workspace->joint_axis, workspace->joint_origin,
                            &workspace->trial_forward);
@@ -613,7 +486,7 @@ static uint8_t arm_ik_iterative_solve(const float target_position[3], const floa
  * @brief 清除标零参考和跨周期 IK 分支状态。
  * @param context 输入输出 IK 上下文。
  * @retval 无。
- * @note 同时以水平参考分支计算机器人基准位姿，供第一次人体标零建立映射。
+ * @note 同时以当前新机械臂的标定零位计算 J7 旋转中心和基准姿态。
  */
 void arm_ik_reset(Arm_Ik_Context_t *context)
 {
@@ -622,96 +495,76 @@ void arm_ik_reset(Arm_Ik_Context_t *context)
     arm_imu_math_matrix_identity(context->neutral_target_rotation);
 
     Arm_IK_Workspace_t *workspace = &g_arm_ik_workspace;
-    memcpy(workspace->solution, g_horizontal_reference_protocol, sizeof(workspace->solution));
+    memset(workspace->solution, 0, sizeof(workspace->solution));
     arm_ik_forward(workspace->solution, &workspace->current, workspace->joint_axis, workspace->joint_origin, &workspace->forward);
     memcpy(context->reference_robot_position, workspace->current.position, sizeof(context->reference_robot_position));
     memcpy(context->reference_robot_rotation, workspace->current.rotation, sizeof(context->reference_robot_rotation));
-    /* Retargeting is defined between the human straight-rod shoulder and
-     * robot J1, while the forearm sensor endpoint maps to robot J6.  Using J2
-     * here silently shortens and offsets the scale baseline. */
-    memcpy(context->robot_shoulder_position, workspace->joint_origin[0], sizeof(context->robot_shoulder_position));
+    context->position_scale = 1.0f; /* diagnostic compatibility: all lengths stay in metres */
 }
 
 /**
- * @brief 从手背旋转矩阵提取用于 J7 的 pitch 角。
- * @param rotation 手背相对零位旋转矩阵。
- * @return pitch 角，单位 rad。
- * @note 采用 atan2 形式，在接近俯仰奇异位置时比直接 asin 更稳定。
- */
-static float arm_ik_extract_pitch(const float rotation[3][3])
-{
-    const float horizontal = sqrtf(rotation[0][0] * rotation[0][0] + rotation[1][0] * rotation[1][0]);
-    return atan2f(-rotation[2][0], horizontal);
-}
-
-/**
- * @brief 将协议关节角反算为旧板协议使用的 raw 角度。
- * @param protocol 输入 J1~J7 协议角，单位 rad。
- * @param raw 输出对应 r1~r7，单位 rad。
+ * @brief 保留旧调试接口中的 raw 数组，内容与当前七轴协议角相同。
+ * @param protocol 输入 J1~J7 相对新机械臂标定零位的角度，单位 rad。
+ * @param raw 输出当前工程使用的同一组七轴角，单位 rad。
  * @retval 无。
  */
 static void arm_ik_raw_from_protocol(const float protocol[ARM_DUAL_IMU_PROTOCOL_DOF], float raw[ARM_DUAL_IMU_PROTOCOL_DOF])
 {
-    raw[0] = protocol[0] - 1.836f;
-    raw[1] = protocol[1] - 0.952f;
-    raw[2] = protocol[2] + 3.148f;
-    raw[3] = protocol[3] + 1.01242732f;
-    raw[4] = 0.040f - protocol[4];
-    raw[5] = protocol[5] + 1.04290104f;
-    raw[6] = protocol[6] + ARM_IK_J7_ZERO_RAW_RAD;
+    memcpy(raw, protocol, sizeof(float) * ARM_DUAL_IMU_PROTOCOL_DOF);
 }
 
 /**
- * @brief 计算六轴 URDF 逆解并独立生成手背 J7 协议角。
+ * @brief 用七轴阻尼最小二乘求解目标 J7 中心位置和完整手背姿态。
  * @param context 输入输出连续解和标零映射上下文。
- * @param position 人体腕部目标位置，单位 m。
- * @param target_rotation 前臂目标末端旋转矩阵。
- * @param hand_rotation 手背相对旋转矩阵，仅用于 J7。
+ * @param position 人体手部三连杆末端目标位置，单位 m。
+ * @param target_rotation 手背目标旋转矩阵。
  * @param protocol_target 输出 J1~J7 协议角，单位 rad。
- * @param raw_target 输出旧 raw 角度，单位 rad。
- * @param wrist_pitch_rad 可选，输出 J7 对应 pitch 角，单位 rad。
- * @return 1 表示前六轴候选解通过误差和有限值检查，0 表示失败；J7 仍按独立手背输入更新。
+ * @param raw_target 输出兼容诊断字段，内容与 protocol_target 一致。
+ * @param wrist_pitch_rad 可选，输出 J7 协议角，单位 rad（仅供旧日志字段兼容）。
+ * @return 1 表示输出可用（已收敛或代价下降的有界跟踪步），0 表示保持上一输出。
+ * @note last_converged 单独表示实际输出是否达到位置和姿态容差；不可达目标不冒充精确解。
  */
-uint8_t arm_ik_solve_protocol(Arm_Ik_Context_t *context, const float position[3], const float target_rotation[3][3], const float hand_rotation[3][3],
+uint8_t arm_ik_solve_protocol(Arm_Ik_Context_t *context, const float position[3], const float target_rotation[3][3],
                               float protocol_target[ARM_DUAL_IMU_PROTOCOL_DOF], float raw_target[ARM_DUAL_IMU_PROTOCOL_DOF], float *wrist_pitch_rad)
 {
-    if (context == NULL || position == NULL || target_rotation == NULL || hand_rotation == NULL || protocol_target == NULL || raw_target == NULL)
-        return 0U;
+    if (context == NULL || position == NULL || target_rotation == NULL || protocol_target == NULL || raw_target == NULL) return 0U;
+    context->last_converged = 0U;
 
     for (uint8_t axis = 0U; axis < 3U; ++axis)
     {
         if (!isfinite(position[axis])) return 0U;
         for (uint8_t column = 0U; column < 3U; ++column)
         {
-            if (!isfinite(target_rotation[axis][column]) || !isfinite(hand_rotation[axis][column])) return 0U;
+            if (!isfinite(target_rotation[axis][column])) return 0U;
         }
     }
+    /* Upstream quaternions are normalized. Reject a malformed matrix here
+     * rather than allowing an invalid SO(3) logarithm to enter the solver. */
+    for (uint8_t row = 0U; row < 3U; ++row)
+    {
+        for (uint8_t column = 0U; column < 3U; ++column)
+        {
+            float dot = 0.0f;
+            for (uint8_t axis = 0U; axis < 3U; ++axis) dot += target_rotation[axis][row] * target_rotation[axis][column];
+            if (fabsf(dot - (row == column ? 1.0f : 0.0f)) > 0.01f) return 0U;
+        }
+    }
+    const float determinant = target_rotation[0][0] * (target_rotation[1][1] * target_rotation[2][2] - target_rotation[1][2] * target_rotation[2][1]) -
+                              target_rotation[0][1] * (target_rotation[1][0] * target_rotation[2][2] - target_rotation[1][2] * target_rotation[2][0]) +
+                              target_rotation[0][2] * (target_rotation[1][0] * target_rotation[2][1] - target_rotation[1][1] * target_rotation[2][0]);
+    if (determinant < 0.99f || determinant > 1.01f) return 0U;
 
     Arm_IK_Workspace_t *workspace = &g_arm_ik_workspace;
-
-    /* J7 只依赖手背 BMI088。它必须独立于前六轴 IK 的成功或失败实时更新。 */
-    const float pitch = arm_ik_extract_pitch(hand_rotation);
-    const float j7_seed = -pitch;
-    const float j7      = arm_ik_clamp_protocol_joint(
-        6U, arm_ik_unwrap_near(j7_seed, context->have_previous_j7 != 0U ? context->previous_j7 : j7_seed));
-    if (!isfinite(j7)) return 0U;
-    /* J7 is intentionally independent of the six-axis IK result. */
-    protocol_target[6]        = j7;
-    raw_target[6]             = j7 + ARM_IK_J7_ZERO_RAW_RAD;
-    context->previous_j7      = j7;
-    context->have_previous_j7 = 1U;
-    if (wrist_pitch_rad != NULL) *wrist_pitch_rad = j7;
 
     if (context->neutral_reference_valid == 0U)
     {
         memcpy(context->neutral_position, position, sizeof(context->neutral_position));
         memcpy(context->neutral_target_rotation, target_rotation, sizeof(context->neutral_target_rotation));
-        arm_ik_prepare_position_map(context, position, workspace);
         context->neutral_reference_valid = 1U;
     }
 
     arm_imu_math_matrix_transpose(context->neutral_target_rotation, workspace->neutral_rotation_transpose);
-    arm_imu_math_matrix_multiply(workspace->neutral_rotation_transpose, target_rotation, workspace->relative_rotation);
+    arm_imu_math_matrix_multiply(target_rotation, workspace->neutral_rotation_transpose, workspace->relative_rotation);
     arm_imu_math_matrix_transpose(g_human_to_robot_local, workspace->local_map_transpose);
     arm_imu_math_matrix_multiply(g_human_to_robot_local, workspace->relative_rotation, workspace->mapped_relative_rotation);
     arm_imu_math_matrix_multiply(workspace->mapped_relative_rotation, workspace->local_map_transpose, workspace->relative_rotation);
@@ -719,44 +572,68 @@ uint8_t arm_ik_solve_protocol(Arm_Ik_Context_t *context, const float position[3]
      * 与位置目标使用同一个空间变换。 */
     arm_imu_math_matrix_multiply(workspace->relative_rotation, context->reference_robot_rotation, context->robot_target_rotation);
 
-    arm_imu_math_matrix_vector(context->human_to_robot_position_rotation, position, workspace->mapped_delta);
+    /* One rigid frame map, no automatic reach scaling or independent axis alignment.
+     * The calibrated human endpoint is anchored to the robot's calibrated J7 center. */
+    for (uint8_t i = 0U; i < 3U; ++i) workspace->position_delta[i] = position[i] - context->neutral_position[i];
+    arm_imu_math_matrix_vector(g_human_to_robot_local, workspace->position_delta, workspace->mapped_delta);
     for (uint8_t i = 0U; i < 3U; ++i)
-        context->robot_target_position[i] = context->robot_shoulder_position[i] + context->position_scale * workspace->mapped_delta[i];
+        context->robot_target_position[i] = context->reference_robot_position[i] + workspace->mapped_delta[i];
 
-    memcpy(workspace->solution, g_horizontal_reference_protocol, sizeof(workspace->solution));
+    memset(workspace->solution, 0, sizeof(workspace->solution));
     if (context->have_previous_protocol_target != 0U)
         memcpy(workspace->solution, context->previous_protocol_target, sizeof(workspace->solution));
     context->last_attempt = 1U;
-    uint8_t solved = arm_ik_iterative_solve(context->robot_target_position, context->robot_target_rotation, workspace->solution, workspace);
+    (void)arm_ik_iterative_solve(context->robot_target_position, context->robot_target_rotation, workspace->solution, workspace);
     context->last_position_error_m   = workspace->position_error;
     context->last_rotation_error_rad = workspace->rotation_error;
     context->last_iterations         = workspace->iterations_used;
 
-    /* A failed previous-branch solve is retried from several physically
-     * distinct, limit-clamped elbow/shoulder branches.  This is deliberately
-     * a fallback: normal motion remains on the previous continuous branch. */
-    for (uint8_t variant = 1U; solved == 0U && variant <= 4U; ++variant)
-    {
-        if (variant == 1U && context->have_previous_protocol_target == 0U) continue;
-        arm_ik_seed_variant(variant, workspace->solution);
-        context->last_attempt = (uint8_t)(variant + 1U);
-        solved = arm_ik_iterative_solve(context->robot_target_position, context->robot_target_rotation, workspace->solution, workspace);
-        context->last_position_error_m   = workspace->position_error;
-        context->last_rotation_error_rad = workspace->rotation_error;
-        context->last_iterations         = workspace->iterations_used;
-    }
-    if (solved == 0U) return 0U;
-
-    /* 保持同一连续角分支，并限制单周期输出变化，避免数值 IK 跨分支跳变。 */
+    /* One local branch per update, with a total bound of MAX_ITERATIONS.
+     * Never multiply the sampling-thread workload with cold multi-seed retries. */
+    float maximum_delta = ARM_IK_MAX_OUTPUT_DELTA_RAD;
     for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint)
     {
-        const float reference = context->have_previous_protocol_target != 0U ? context->previous_protocol_target[joint]
-                                                                            : g_horizontal_reference_protocol[joint];
-        const float continuous_solution = arm_ik_unwrap_near(workspace->solution[joint], reference);
-        const float delta = arm_imu_math_clampf(continuous_solution - reference, -ARM_IK_MAX_OUTPUT_DELTA_RAD, ARM_IK_MAX_OUTPUT_DELTA_RAD);
-        workspace->candidate_protocol[joint] = arm_ik_clamp_protocol_joint(joint, reference + delta);
+        const float reference = context->have_previous_protocol_target != 0U ? context->previous_protocol_target[joint] : 0.0f;
+        if (!isfinite(workspace->solution[joint])) return 0U;
+        const float delta = fabsf(workspace->solution[joint] - reference);
+        if (delta > maximum_delta) maximum_delta = delta;
     }
-    workspace->candidate_protocol[6] = j7;
+
+    /* Scale the entire joint-space delta, preserving its direction. Check the
+     * actual rate-limited output, not just the internal solver's final pose. */
+    uint8_t output_accepted = 0U;
+    for (uint8_t backtrack = 0U; backtrack < ARM_IK_LINE_SEARCH_STEPS; ++backtrack)
+    {
+        const float scale = (ARM_IK_MAX_OUTPUT_DELTA_RAD / maximum_delta) / (float)(1U << backtrack);
+        for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint)
+        {
+            const float reference = context->have_previous_protocol_target != 0U ? context->previous_protocol_target[joint] : 0.0f;
+            workspace->candidate_protocol[joint] = arm_ik_clamp_protocol_joint(joint, reference + scale * (workspace->solution[joint] - reference));
+        }
+        arm_ik_forward(workspace->candidate_protocol, &workspace->current, workspace->joint_axis, workspace->joint_origin, &workspace->forward);
+        arm_ik_pose_errors(context->robot_target_position, context->robot_target_rotation, &workspace->current, workspace->error,
+                           &workspace->position_error, &workspace->rotation_error);
+        context->last_converged = (workspace->position_error < ARM_IK_POSITION_TOLERANCE_M &&
+                                   workspace->rotation_error < ARM_IK_ROTATION_TOLERANCE_RAD) ? 1U : 0U;
+        if (context->last_converged != 0U || arm_ik_cost(workspace->error) + 1.0e-8f < workspace->initial_cost)
+        {
+            output_accepted = 1U;
+            break;
+        }
+    }
+    context->last_position_error_m = workspace->position_error;
+    context->last_rotation_error_rad = workspace->rotation_error;
+    if (output_accepted == 0U)
+    {
+        /* Failure diagnostics also describe the held output, not a rejected trial. */
+        memset(workspace->candidate_protocol, 0, sizeof(workspace->candidate_protocol));
+        if (context->have_previous_protocol_target != 0U)
+            memcpy(workspace->candidate_protocol, context->previous_protocol_target, sizeof(workspace->candidate_protocol));
+        arm_ik_forward(workspace->candidate_protocol, &workspace->current, workspace->joint_axis, workspace->joint_origin, &workspace->forward);
+        arm_ik_pose_errors(context->robot_target_position, context->robot_target_rotation, &workspace->current, workspace->error,
+                           &context->last_position_error_m, &context->last_rotation_error_rad);
+        return 0U;
+    }
     arm_ik_raw_from_protocol(workspace->candidate_protocol, workspace->candidate_raw);
     for (uint8_t i = 0U; i < ARM_DUAL_IMU_PROTOCOL_DOF; ++i)
     {
@@ -768,5 +645,6 @@ uint8_t arm_ik_solve_protocol(Arm_Ik_Context_t *context, const float position[3]
     memcpy(raw_target, workspace->candidate_raw, sizeof(workspace->candidate_raw));
     memcpy(context->previous_protocol_target, workspace->candidate_protocol, sizeof(context->previous_protocol_target));
     context->have_previous_protocol_target = 1U;
+    if (wrist_pitch_rad != NULL) *wrist_pitch_rad = workspace->candidate_protocol[6];
     return 1U;
 }

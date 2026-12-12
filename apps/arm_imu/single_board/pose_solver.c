@@ -46,7 +46,7 @@ void arm_pose_solver_capture_zero(Arm_Pose_Solver_t *solver, const float upper_r
 }
 
 /**
- * @brief 从三路原始旋转矩阵计算相对姿态、三段位置链和六轴解析逆解。
+ * @brief 从三路原始旋转矩阵计算相对姿态、三段位置链和七轴阻尼最小二乘逆解。
  * @param solver 输入输出姿态求解器上下文，保存校准矩阵和连续角状态。
  * @param upper_raw 输入大臂 IMU 原始旋转矩阵。
  * @param forearm_raw 输入前臂 HL04 原始旋转矩阵。
@@ -81,10 +81,9 @@ uint8_t arm_pose_solver_solve(Arm_Pose_Solver_t *solver, const float upper_raw[3
         state->target_position_m[i] = state->wrist_position_m[i] + hand_vector[i];
     }
 
-    /* 前两路 IMU 控制 J1~J6：前臂相对旋转给出六轴末端方向。
-     * 固定左乘矩阵会在 IK 的 neutral^T * current 中完全抵消，真正的人体到
-     * 机器人基座变换统一由 arm_ik.c 处理。手背 BMI088 只生成 J7。 */
-    memcpy(state->target_rotation, state->forearm_rotation, sizeof(state->target_rotation));
+    /* 三段手臂向量给出位置目标；手背 BMI088 给出完整的 J7 目标姿态。
+     * 求解器把位置映射到机器人 J7 旋转中心，并用七个关节共同拟合 6D 位姿。 */
+    memcpy(state->target_rotation, state->hand_rotation, sizeof(state->target_rotation));
     state->pose_valid = 1U;
 
     /* 姿态和三段位置每轮更新；计算量较大的数值 IK 只按固定周期运行。 */
@@ -92,11 +91,12 @@ uint8_t arm_pose_solver_solve(Arm_Pose_Solver_t *solver, const float upper_raw[3
     solver->last_ik_tick       = now;
     solver->ik_due_immediately = 0U;
 
-    /* 前六轴按 URDF 链求解腕部中心；手长向量保留用于目标点和姿态观测。 */
-    state->ik_valid = arm_ik_solve_protocol(&solver->arm_ik, state->wrist_position_m, state->target_rotation, state->hand_rotation,
+    /* 三段人体臂末端点对应机器人 J7 旋转中心；J7 本身也参与 6D DLS 解算。 */
+    state->ik_valid = arm_ik_solve_protocol(&solver->arm_ik, state->target_position_m, state->target_rotation,
                                             state->protocol_joint_target_rad, state->raw_joint_target_rad, &state->wrist_pitch_rad);
     state->ik_position_error_m   = solver->arm_ik.last_position_error_m;
     state->ik_rotation_error_rad = solver->arm_ik.last_rotation_error_rad;
+    state->ik_converged          = solver->arm_ik.last_converged;
     state->ik_position_scale     = solver->arm_ik.position_scale;
     memcpy(state->robot_target_position_m, solver->arm_ik.robot_target_position, sizeof(state->robot_target_position_m));
     state->ik_iterations         = solver->arm_ik.last_iterations;

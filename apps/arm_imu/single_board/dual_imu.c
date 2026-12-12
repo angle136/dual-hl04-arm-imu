@@ -110,7 +110,7 @@ static void arm_dual_imu_update_zero(Arm_Dual_Imu_Context_t *context, ULONG now,
 }
 
 /**
- * @brief 从三路最新 IMU 数据计算相对姿态、三段位置链和六轴数值逆解。
+ * @brief 从三路最新 IMU 数据计算相对姿态、三段位置链和七轴数值逆解。
  * @param context 输入输出三 IMU 上下文，保存标零请求、求解器和发布状态。
  * @retval 无。
  * @note 调用关系：由手臂 IMU 工作线程每轮调用；任一路数据超时或未校准时仅发布有效性状态，不执行位姿和逆解。
@@ -179,6 +179,7 @@ static void arm_dual_imu_calculate(Arm_Dual_Imu_Context_t *context)
     if (state->upper_imu_valid == 0U || state->forearm_imu_valid == 0U || state->hand_imu_valid == 0U || context->pose_solver.calibrated == 0U)
     {
         state->ik_valid       = 0U;
+        state->ik_converged   = 0U;
         state->protocol_valid = 0U;
         arm_dual_imu_publish(state);
         return;

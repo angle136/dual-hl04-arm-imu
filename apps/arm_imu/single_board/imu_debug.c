@@ -149,12 +149,13 @@ static void arm_imu_debug_log_status(const Arm_Dual_Imu_State_t *state)
           (unsigned long)state->hand_update_count);
     LOG_I("wrist=[%.3f %.3f %.3f] hand=[%.3f %.3f %.3f]", state->wrist_position_m[0], state->wrist_position_m[1], state->wrist_position_m[2],
           state->target_position_m[0], state->target_position_m[1], state->target_position_m[2]);
-    LOG_I("robot_j6_target=[%.3f %.3f %.3f]", state->robot_target_position_m[0], state->robot_target_position_m[1], state->robot_target_position_m[2]);
+    LOG_I("robot_j7_target=[%.3f %.3f %.3f]", state->robot_target_position_m[0], state->robot_target_position_m[1], state->robot_target_position_m[2]);
     LOG_I("joint=[%.5f %.5f %.5f %.5f %.5f %.5f]", state->legacy_joint_target_rad[0], state->legacy_joint_target_rad[1],
           state->legacy_joint_target_rad[2], state->legacy_joint_target_rad[3], state->legacy_joint_target_rad[4], state->legacy_joint_target_rad[5]);
     LOG_I("ikdiag valid=%u protocol=%u try=%u iter=%u pos=%.4f rot=%.4f scale=%.3f j7=%.5f", (unsigned)state->ik_valid,
           (unsigned)state->protocol_valid, (unsigned)state->ik_attempt, (unsigned)state->ik_iterations, state->ik_position_error_m,
           state->ik_rotation_error_rad, state->ik_position_scale, state->protocol_joint_target_rad[6]);
+    LOG_I("ik converged=%u (output tolerance: 5mm / 0.025rad)", (unsigned)state->ik_converged);
 }
 
 /**
@@ -234,11 +235,9 @@ static void arm_imu_debug_stream_joint_frame(const Arm_Dual_Imu_State_t *state)
 
     if (state->ik_valid != 0U)
     {
-        memcpy(g_arm_imu_debug_last_valid_joint, state->protocol_joint_target_rad, sizeof(float) * ARM_DUAL_IMU_IK_DOF);
+        memcpy(g_arm_imu_debug_last_valid_joint, state->protocol_joint_target_rad, sizeof(g_arm_imu_debug_last_valid_joint));
         g_arm_imu_debug_have_valid_joint = 1U;
     }
-    if (state->hand_imu_valid != 0U && state->calibrated != 0U)
-        g_arm_imu_debug_last_valid_joint[6] = state->protocol_joint_target_rad[6];
     /* 在线但尚未标零或尚无可达解时，不发默认零角；掉线时始终发送保持位。 */
     if (all_imu_online != 0U && (state->calibrated == 0U || g_arm_imu_debug_have_valid_joint == 0U)) return;
 
@@ -251,7 +250,7 @@ static void arm_imu_debug_stream_joint_frame(const Arm_Dual_Imu_State_t *state)
     g_arm_imu_debug_frame[2] = g_arm_imu_debug_sequence++;
     memcpy(&g_arm_imu_debug_frame[3], payload, sizeof(payload));
     const uint8_t follow_valid =
-        (all_imu_online != 0U && state->calibrated != 0U && g_arm_imu_debug_have_valid_joint != 0U) ? 1U : 0U;
+        (all_imu_online != 0U && state->calibrated != 0U && state->ik_valid != 0U && g_arm_imu_debug_have_valid_joint != 0U) ? 1U : 0U;
     const uint32_t status = follow_valid != 0U ? ARM_IMU_DEBUG_STATUS_FULL_FOLLOW : ARM_IMU_DEBUG_STATUS_HOLD_CURRENT;
     memcpy(&g_arm_imu_debug_frame[3U + sizeof(payload)], &status, sizeof(status));
     g_arm_imu_debug_frame[ARM_IMU_DEBUG_FRAME_SIZE - 1U] = ARM_IMU_DEBUG_FRAME_TAIL;
