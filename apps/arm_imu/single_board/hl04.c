@@ -655,6 +655,10 @@ uint8_t arm_hl04_init(void)
         LOG_E("forearm HL04 CAN2 init failed: rx_id=0x%08lX", (unsigned long)ARM_DUAL_IMU_CAN_RX_ID);
         return 0U;
     }
+#if (ARM_DUAL_IMU_CAN1_SNIFF_ENABLE != 0)
+    LOG_W("CAN1 sniff enabled: accept-all, burst=%lu period=%lums",
+          (unsigned long)ARM_DUAL_IMU_CAN1_SNIFF_BURST, (unsigned long)ARM_DUAL_IMU_CAN1_SNIFF_PERIOD_MS);
+#endif
     return 1U;
 }
 
