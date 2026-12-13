@@ -5,10 +5,10 @@ STM32F407 + ThreadX 三 IMU 三段手臂姿态采集与机械臂位姿解算工�
 ## 当前硬件配置
 
 - 控制器：DJI C 型开发板，STM32F407IG；
-- 大臂 HL04：USART1，`921600 baud`；
-- 前臂 HL04：CAN2，`500 kbit/s`；
+- 大臂 HL04：CAN1，标准帧 `0x488`，`500 kbit/s`；
+- 前臂 HL04：CAN2，标准帧 `0x488`，`500 kbit/s`；
 - 手背姿态：主控板内置 BMI088，经 INS EKF 输出 `w,x,y,z` 四元数；
-- CAN 协议：CANopen 标准帧，节点 8，TPDO4 四元数 ID `0x488`；
+- CAN 协议：两条物理隔离总线均使用 CANopen 标准帧，节点 8，TPDO4 四元数 ID `0x488`。相同 ID 只在各自总线内匹配，不会互相冲突；
 - 三段长度：大臂 `0.204 m`、前臂 `0.120 m`、腕部到手部目标点 `0.090 m`；
 - 手动标零：板载 KEY（PA0）；
 - J-Link RTT Channel 0：普通日志；

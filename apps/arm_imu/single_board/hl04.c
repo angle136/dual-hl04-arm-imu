@@ -51,8 +51,10 @@ typedef struct
 {
     UART_Device      *uart;
     Arm_Hl04_Parser_t parser;
-    volatile uint32_t forearm_packet_count;
-    volatile uint32_t forearm_frame_error_count;
+    volatile uint32_t upper_can_packet_count;
+    volatile uint32_t upper_can_frame_error_count;
+    volatile uint32_t forearm_can_packet_count;
+    volatile uint32_t forearm_can_frame_error_count;
     ULONG             uart_start_tick;
     ULONG             uart_diag_log_tick;
     uint32_t          uart_diag_prev_dma_position;
@@ -77,8 +79,9 @@ typedef struct
 BUFFER_SECTION static uint8_t g_arm_hl04_uart_buffer[ARM_HL04_UART_BUFFER_SIZE];
 static Arm_Hl04_Context_t     g_arm_hl04_context;
 
-volatile Arm_Hl04_Uart_Data_t      g_upper_hl04_uart_data;
-volatile Arm_Hl04_Uart_Raw_Frame_t g_upper_hl04_uart_raw_frame;
+static volatile Arm_Hl04_Uart_Data_t      g_upper_hl04_uart_data;
+static volatile Arm_Hl04_Uart_Raw_Frame_t g_upper_hl04_uart_raw_frame;
+volatile Arm_Hl04_Can_Data_t             g_upper_hl04_can_data;
 volatile Arm_Hl04_Can_Data_t       g_forearm_hl04_can_data;
 
 /**
@@ -150,20 +153,20 @@ static void arm_hl04_uart_publish(const Arm_Hl04_Uart_Data_t *data)
 }
 
 /**
- * @brief 以序列锁方式发布前臂 HL04 CAN 解码结果。
+ * @brief 以序列锁方式发布一路 HL04 CAN 解码结果。
  * @param data 输入当前 CAN 帧的解码数据；无效帧也会携带错误计数发布。
  * @retval 无。
  * @note 调用关系：由 arm_hl04_can_decode() 在成功和错误路径调用。
  */
-static void arm_hl04_can_publish(const Arm_Hl04_Can_Data_t *data)
+static void arm_hl04_can_publish(volatile Arm_Hl04_Can_Data_t *published, const Arm_Hl04_Can_Data_t *data)
 {
-    const size_t payload_offset      = offsetof(Arm_Hl04_Can_Data_t, last_rx_tick);
-    uint32_t     odd_sequence        = (g_forearm_hl04_can_data.sequence + 1U) | 1U;
-    g_forearm_hl04_can_data.sequence = odd_sequence;
+    const size_t payload_offset = offsetof(Arm_Hl04_Can_Data_t, last_rx_tick);
+    uint32_t     odd_sequence   = (published->sequence + 1U) | 1U;
+    published->sequence = odd_sequence;
     __DMB();
-    memcpy((uint8_t *)(void *)&g_forearm_hl04_can_data + payload_offset, (const uint8_t *)data + payload_offset, sizeof(*data) - payload_offset);
+    memcpy((uint8_t *)(void *)published + payload_offset, (const uint8_t *)data + payload_offset, sizeof(*data) - payload_offset);
     __DMB();
-    g_forearm_hl04_can_data.sequence = odd_sequence + 1U;
+    published->sequence = odd_sequence + 1U;
 }
 
 /**
@@ -392,32 +395,35 @@ static uint8_t arm_hl04_parser_feed(Arm_Hl04_Parser_t *parser, uint8_t byte, Arm
 }
 
 /**
- * @brief 解码并发布一个前臂 HL04 CAN 四元数帧。
- * @param context 输入输出 HL04 上下文，用于累计前臂包数和错误数。
+ * @brief 解码并发布一路 HL04 CAN 四元数帧。
+ * @param published 该总线对应的公开快照。
+ * @param packet_count 该总线累计收包计数。
+ * @param frame_error_count 该总线累计错误计数。
  * @param can_id 输入接收帧标准标识符。
  * @param bytes 输入 CAN 数据区。
  * @param length 输入数据长度，单位字节。
  * @retval 无。
  * @note 调用关系：由 arm_hl04_can_poll() 对通过标识符筛选的帧调用。
  */
-static void arm_hl04_can_decode(Arm_Hl04_Context_t *context, uint32_t can_id, const uint8_t *bytes, uint8_t length)
+static void arm_hl04_can_decode(volatile Arm_Hl04_Can_Data_t *published, volatile uint32_t *packet_count,
+                                volatile uint32_t *frame_error_count, uint32_t can_id, const uint8_t *bytes, uint8_t length)
 {
-    if (context == NULL || bytes == NULL) return;
+    if (published == NULL || packet_count == NULL || frame_error_count == NULL || bytes == NULL) return;
 
     Arm_Hl04_Can_Data_t data = {0};
     data.last_rx_tick        = tx_time_get();
     data.can_id              = can_id;
     data.dlc                 = length;
-    context->forearm_packet_count++;
-    data.packet_count = context->forearm_packet_count;
+    (*packet_count)++;
+    data.packet_count = *packet_count;
 
     uint8_t copy_length = length > ARM_HL04_CAN_RAW_FRAME_SIZE ? ARM_HL04_CAN_RAW_FRAME_SIZE : length;
     memcpy(data.raw_frame, bytes, copy_length);
     if (length != ARM_HL04_CAN_RAW_FRAME_SIZE)
     {
-        context->forearm_frame_error_count++;
-        data.frame_error_count = context->forearm_frame_error_count;
-        arm_hl04_can_publish(&data);
+        (*frame_error_count)++;
+        data.frame_error_count = *frame_error_count;
+        arm_hl04_can_publish(published, &data);
         return;
     }
 
@@ -431,32 +437,32 @@ static void arm_hl04_can_decode(Arm_Hl04_Context_t *context, uint32_t can_id, co
     float normalized[4];
     if (arm_imu_math_normalize_quaternion(data.quaternion, normalized) == 0U)
     {
-        context->forearm_frame_error_count++;
-        data.frame_error_count = context->forearm_frame_error_count;
-        arm_hl04_can_publish(&data);
+        (*frame_error_count)++;
+        data.frame_error_count = *frame_error_count;
+        arm_hl04_can_publish(published, &data);
         return;
     }
     memcpy(data.quaternion, normalized, sizeof(data.quaternion));
 
-    data.frame_error_count = context->forearm_frame_error_count;
+    data.frame_error_count = *frame_error_count;
     data.frame_valid       = 1U;
-    arm_hl04_can_publish(&data);
+    arm_hl04_can_publish(published, &data);
 }
 
 /**
- * @brief 初始化前臂 HL04 所用 CAN2 和精确接收滤波器。
- * @param 无。
+ * @brief 初始化一路 HL04 CAN 和精确接收滤波器。
+ * @param can 要初始化的 CAN 控制器。
+ * @param filter_bank 该控制器使用的 bxCAN 过滤器 bank。
  * @return 1 表示 CAN 初始化、滤波器配置和启动全部成功，0 表示任一步骤失败。
  * @note 调用关系：仅由 arm_hl04_init() 调用。
  */
-static uint8_t arm_hl04_can_init(void)
+static uint8_t arm_hl04_can_init(CAN_HandleTypeDef *can, uint8_t filter_bank)
 {
-    CAN_HandleTypeDef *const can    = BSP_CAN_HANDLE2;
     CAN_FilterTypeDef        filter = {
                .FilterMode           = CAN_FILTERMODE_IDMASK,
                .FilterScale          = CAN_FILTERSCALE_32BIT,
                .FilterFIFOAssignment = CAN_FILTER_FIFO0,
-               .FilterBank           = ARM_HL04_CAN_FILTER_BANK,
+               .FilterBank           = filter_bank,
                .SlaveStartFilterBank = ARM_HL04_CAN_FILTER_BANK,
                .FilterIdHigh         = (uint16_t)(((uint32_t)ARM_DUAL_IMU_CAN_RX_ID & 0x7FFU) << 5U),
                .FilterIdLow          = 0U,
@@ -473,14 +479,17 @@ static uint8_t arm_hl04_can_init(void)
 }
 
 /**
- * @brief 轮询并清空 CAN2 FIFO0 中待处理的前臂 HL04 帧。
- * @param context 输入输出 HL04 上下文，用于解码和累计错误计数。
+ * @brief 轮询并清空一路 CAN FIFO0 中待处理的 HL04 帧。
+ * @param can 要读取的 CAN 控制器。
+ * @param published 该总线对应的公开快照。
+ * @param packet_count 该总线累计收包计数。
+ * @param frame_error_count 该总线累计错误计数。
  * @retval 无。
- * @note 调用关系：由 arm_hl04_poll() 每轮在 UART 处理后调用；非法帧只累计错误，不进入姿态解算。
+ * @note 调用关系：由 arm_hl04_poll() 分别轮询 CAN1 和 CAN2；非法帧只累计错误，不进入姿态解算。
  */
-static void arm_hl04_can_poll(Arm_Hl04_Context_t *context)
+static void arm_hl04_can_poll(CAN_HandleTypeDef *can, volatile Arm_Hl04_Can_Data_t *published,
+                              volatile uint32_t *packet_count, volatile uint32_t *frame_error_count)
 {
-    CAN_HandleTypeDef *const can = BSP_CAN_HANDLE2;
     uint8_t                  processed = 0U;
 
     while (processed < ARM_HL04_CAN_FIFO_DEPTH && HAL_CAN_GetRxFifoFillLevel(can, CAN_RX_FIFO0) > 0U)
@@ -490,39 +499,39 @@ static void arm_hl04_can_poll(Arm_Hl04_Context_t *context)
         uint8_t             rx_data[ARM_HL04_CAN_RAW_FRAME_SIZE];
         if (HAL_CAN_GetRxMessage(can, CAN_RX_FIFO0, &rx_header, rx_data) != HAL_OK)
         {
-            context->forearm_frame_error_count++;
+            (*frame_error_count)++;
             continue;
         }
 
         if (rx_header.IDE != CAN_ID_STD || rx_header.StdId != ARM_DUAL_IMU_CAN_RX_ID || rx_header.RTR != CAN_RTR_DATA ||
             rx_header.DLC != ARM_HL04_CAN_RAW_FRAME_SIZE)
         {
-            context->forearm_frame_error_count++;
+            (*frame_error_count)++;
             continue;
         }
 
-        arm_hl04_can_decode(context, rx_header.StdId, rx_data, (uint8_t)rx_header.DLC);
+        arm_hl04_can_decode(published, packet_count, frame_error_count, rx_header.StdId, rx_data, (uint8_t)rx_header.DLC);
     }
 }
 
 /**
- * @brief 获取一致的大臂 HL04 UART 数据快照。
+ * @brief 获取一致的大臂 CAN1 HL04 数据快照。
  * @param data 输出快照。
  * @return 1 表示序列锁读取成功，0 表示参数无效或四次尝试期间持续发生并发写入。
  * @note 调用关系：由 arm_dual_imu_calculate() 每周期读取最新大臂数据。
  */
-uint8_t arm_hl04_get_upper(Arm_Hl04_Uart_Data_t *data)
+uint8_t arm_hl04_get_upper(Arm_Hl04_Can_Data_t *data)
 {
     if (data == NULL) return 0U;
 
     for (uint8_t attempt = 0U; attempt < 4U; ++attempt)
     {
-        uint32_t sequence_before = g_upper_hl04_uart_data.sequence;
+        uint32_t sequence_before = g_upper_hl04_can_data.sequence;
         if ((sequence_before & 1U) != 0U) continue;
         __DMB();
-        memcpy(data, (const void *)&g_upper_hl04_uart_data, sizeof(*data));
+        memcpy(data, (const void *)&g_upper_hl04_can_data, sizeof(*data));
         __DMB();
-        if (sequence_before == g_upper_hl04_uart_data.sequence) return 1U;
+        if (sequence_before == g_upper_hl04_can_data.sequence) return 1U;
     }
     return 0U;
 }
@@ -559,14 +568,14 @@ void arm_hl04_get_stats(Arm_Hl04_Stats_t *stats)
 {
     if (stats == NULL) return;
 
-    stats->upper_packet_count        = g_arm_hl04_context.parser.packet_count;
-    stats->upper_frame_error_count   = g_arm_hl04_context.parser.frame_error_count;
-    stats->forearm_packet_count      = g_arm_hl04_context.forearm_packet_count;
-    stats->forearm_frame_error_count = g_arm_hl04_context.forearm_frame_error_count;
+    stats->upper_packet_count        = g_arm_hl04_context.upper_can_packet_count;
+    stats->upper_frame_error_count   = g_arm_hl04_context.upper_can_frame_error_count;
+    stats->forearm_packet_count      = g_arm_hl04_context.forearm_can_packet_count;
+    stats->forearm_frame_error_count = g_arm_hl04_context.forearm_can_frame_error_count;
 }
 
 /**
- * @brief 初始化大臂 HL04 USART1 DMA 接收和前臂 HL04 CAN2 接收。
+ * @brief 初始化大臂 CAN1 与前臂 CAN2 的 HL04 接收。
  * @param 无。
  * @return 1 表示两路接口均初始化成功，0 表示任一步骤失败。
  * @note 调用关系：由 arm_dual_imu_init() 在线程创建前调用。
@@ -574,44 +583,16 @@ void arm_hl04_get_stats(Arm_Hl04_Stats_t *stats)
 uint8_t arm_hl04_init(void)
 {
     memset(&g_arm_hl04_context, 0, sizeof(g_arm_hl04_context));
-    memset((void *)&g_upper_hl04_uart_data, 0, sizeof(g_upper_hl04_uart_data));
-    memset((void *)&g_upper_hl04_uart_raw_frame, 0, sizeof(g_upper_hl04_uart_raw_frame));
+    memset((void *)&g_upper_hl04_can_data, 0, sizeof(g_upper_hl04_can_data));
     memset((void *)&g_forearm_hl04_can_data, 0, sizeof(g_forearm_hl04_can_data));
     arm_hl04_parser_reset(&g_arm_hl04_context.parser);
 
-    ARM_DUAL_IMU_UART.Init.BaudRate = ARM_DUAL_IMU_UART_BAUD;
-    if (HAL_UART_Init(&ARM_DUAL_IMU_UART) != HAL_OK)
+    if (arm_hl04_can_init(BSP_CAN_HANDLE1, 0U) == 0U)
     {
-        LOG_E("HL04 UART init failed");
+        LOG_E("upper HL04 CAN1 init failed: rx_id=0x%08lX", (unsigned long)ARM_DUAL_IMU_CAN_RX_ID);
         return 0U;
     }
-
-    UART_Device_init_config uart_config = {
-        .huart           = &ARM_DUAL_IMU_UART,
-        .rx_buf          = g_arm_hl04_uart_buffer,
-        .rx_buf_size     = sizeof(g_arm_hl04_uart_buffer),
-        .expected_rx_len = 0U,
-        .rx_mode         = UART_MODE_DMA,
-        .tx_mode         = UART_MODE_BLOCKING,
-    };
-    g_arm_hl04_context.uart = BSP_UART_Device_Init(&uart_config);
-    if (g_arm_hl04_context.uart == NULL)
-    {
-        LOG_E("HL04 UART device registration failed");
-        return 0U;
-    }
-
-    /* HL04 可能在主控进入 APP 前已经输出，先丢弃半帧并从干净状态重新接收。 */
-    if (BSP_UART_Rearm_DMA(g_arm_hl04_context.uart) != 0)
-    {
-        LOG_E("HL04 UART DMA start failed");
-        return 0U;
-    }
-    g_arm_hl04_context.uart_start_tick = tx_time_get();
-    g_arm_hl04_context.uart_current_baud = ARM_DUAL_IMU_UART_BAUD;
-    g_arm_hl04_context.uart_probe_stage = 0U;
-
-    if (arm_hl04_can_init() == 0U)
+    if (arm_hl04_can_init(BSP_CAN_HANDLE2, ARM_HL04_CAN_FILTER_BANK) == 0U)
     {
         LOG_E("forearm HL04 CAN2 init failed: rx_id=0x%08lX", (unsigned long)ARM_DUAL_IMU_CAN_RX_ID);
         return 0U;
@@ -619,6 +600,9 @@ uint8_t arm_hl04_init(void)
     return 1U;
 }
 
+/* Legacy UART polling/recovery is retained below for reference only. The
+ * active arm_imu transport is now CAN1 (upper) plus CAN2 (forearm). */
+#if 0
 /**
  * @brief 读取并解析一批大臂 UART 字节，随后清空前臂 CAN2 接收 FIFO。
  * @param 无。
@@ -809,4 +793,20 @@ void arm_hl04_poll(void)
 #endif
 
     arm_hl04_can_poll(&g_arm_hl04_context);
+}
+#endif
+
+/**
+ * @brief 轮询 CAN1 大臂和 CAN2 前臂 HL04 四元数帧。
+ * @retval 无。
+ * @note 两个 CAN 控制器是物理隔离的总线，因此可使用相同的 0x488 标准帧 ID。
+ */
+void arm_hl04_poll(void)
+{
+    arm_hl04_can_poll(BSP_CAN_HANDLE1, &g_upper_hl04_can_data,
+                      &g_arm_hl04_context.upper_can_packet_count,
+                      &g_arm_hl04_context.upper_can_frame_error_count);
+    arm_hl04_can_poll(BSP_CAN_HANDLE2, &g_forearm_hl04_can_data,
+                      &g_arm_hl04_context.forearm_can_packet_count,
+                      &g_arm_hl04_context.forearm_can_frame_error_count);
 }

@@ -144,7 +144,7 @@ static void arm_imu_debug_log_status(const Arm_Dual_Imu_State_t *state)
     LOG_I("valid upper=%u forearm=%u hand=%u cal=%u zero=%lu pose=%u ik=%u", (unsigned)state->upper_imu_valid, (unsigned)state->forearm_imu_valid,
           (unsigned)state->hand_imu_valid, (unsigned)state->calibrated, (unsigned long)state->zero_count, (unsigned)state->pose_valid,
           (unsigned)state->ik_valid);
-    LOG_I("rx uart[pkt=%lu err=%lu] can[pkt=%lu err=%lu] bmi088[update=%lu]", (unsigned long)state->upper_packet_count,
+    LOG_I("rx can1[pkt=%lu err=%lu] can2[pkt=%lu err=%lu] bmi088[update=%lu]", (unsigned long)state->upper_packet_count,
           (unsigned long)state->upper_frame_error_count, (unsigned long)state->forearm_packet_count, (unsigned long)state->forearm_frame_error_count,
           (unsigned long)state->hand_update_count);
     LOG_I("wrist=[%.3f %.3f %.3f] hand=[%.3f %.3f %.3f]", state->wrist_position_m[0], state->wrist_position_m[1], state->wrist_position_m[2],

@@ -1,4 +1,4 @@
-# 三 IMU 三段手臂 APP：USART1 HL04 接大臂，CAN2 HL04 接前臂，板载 BMI088 位于手背。
+# 三 IMU 三段手臂 APP：CAN1 HL04 接大臂，CAN2 HL04 接前臂，板载 BMI088 位于手背。
 
 include(${CMAKE_CURRENT_LIST_DIR}/../../modules/module_config.cmake)
 
@@ -9,11 +9,8 @@ set(MODULES_CHASSIS "")
 set(BMI088_TEMP_ENABLE             1)
 set(BMI088_TEMP_SET                35.0)
 set(ARM_DUAL_IMU_ENABLE             1)
-set(ARM_DUAL_IMU_UART               huart1)
-set(ARM_DUAL_IMU_UART_BAUD          921600)
-# HI04 出厂值为 115200；模块未保存 921600 配置时自动回退到出厂波特率。
-set(ARM_DUAL_IMU_UART_FALLBACK_BAUD 115200)
-# 当前 HL04 实测配置：CANopen、500 kbit/s、节点 8、TPDO4 四元数标准帧。
+# 当前两路 HL04 均使用独立 CAN 总线；CANopen、500 kbit/s、节点 8、TPDO4 四元数标准帧。
+# 两条物理总线相互隔离，因此可以使用相同的标准帧 ID。
 set(ARM_DUAL_IMU_CAN_RX_ID          0x488)
 set(ARM_DUAL_IMU_CAN_PRESCALER      6)
 set(ARM_DUAL_IMU_TASK_STACK_SIZE    2048)

@@ -6,8 +6,9 @@
 
 本 APP 从三个姿态源获得人体手臂姿态：
 
-- 大臂 HL04：USART1，UART 二进制 HI91 帧；
+- 大臂 HL04：CAN1，CANopen 标准帧 `0x488`，8 字节四元数；
 - 前臂 HL04：CAN2，CANopen 标准帧 `0x488`，8 字节四元数；
+- CAN1 和 CAN2 是两条物理隔离总线，因此两台 HL04 可以使用相同的节点帧 ID；
 - 手背 BMI088：主控板内部模块，经 `INS` 输出融合四元数。
 
 它们被组合为三段连杆：
@@ -27,14 +28,13 @@ APP_Init()
           -> arm_pose_solver_init()
           -> arm_onboard_imu_init()
           -> arm_hl04_init()
-              -> USART1 DMA
-              -> CAN2 过滤器和 FIFO0
+              -> CAN1/CAN2 过滤器和 FIFO0
           -> 创建 arm_imu ThreadX 线程
       -> 注册 KEY 外部中断
       -> 可选创建 arm_imu_debug 线程
 
 arm_imu 线程每轮：
-  arm_hl04_poll()       读取 UART、解析 HI91、清空 CAN FIFO
+  arm_hl04_poll()       分别轮询 CAN1/CAN2 FIFO0 并解析四元数
   arm_onboard_imu_poll()抓取 INS 最新样本
   arm_dual_imu_calculate() 校验超时、标零、位姿和 IK
   tx_thread_sleep(1)
@@ -46,11 +46,10 @@ arm_imu 线程每轮：
 
 ### 3.1 原始通信层
 
-`hl04.c` 保存三个 Ozone 变量：
+`hl04.c` 保存两个 Ozone 变量：
 
-- `g_upper_hl04_uart_data`：大臂最近一帧 UART 原始字段和解析值；
-- `g_upper_hl04_uart_raw_frame`：大臂最近完整原始字节帧；
-- `g_forearm_hl04_can_data`：前臂最近 CAN ID、8 字节原始数据和四元数。
+- `g_upper_hl04_can_data`：大臂 CAN1 最近一帧的 CAN ID、8 字节原始数据和四元数；
+- `g_forearm_hl04_can_data`：前臂 CAN2 最近一帧的 CAN ID、8 字节原始数据和四元数。
 
 `onboard_imu.c` 保存 `g_hand_bmi088_data`，其中包含 INS 四元数、欧拉角、原始/修正陀螺、在线 bias、温度和静止状态。
 
@@ -185,24 +184,9 @@ set(ARM_DUAL_IMU_AUTO_ZERO_DELAY_MS 1000)
 
 ## 7. 通信解析重点
 
-### UART HI91
+### CANopen 四元数帧
 
-解析器是逐字节状态机：
-
-```text
-WAIT_HEADER_0 -> WAIT_HEADER_1 -> READ_LENGTH_LOW
-              -> READ_LENGTH_HIGH -> READ_BODY
-```
-
-长度先限制在 `76..92`，再检查整帧不超过 100 字节原始缓存。标签必须是 `0x91`，四元数必须有限且可归一化。原始帧先发布到 Ozone，便于区分“收到坏帧”和“完全没收到”。
-
-### CAN2
-
-硬件过滤器只放行标准数据帧 `0x488`，软件再次检查 IDE、StdId、RTR 和 DLC。8 字节按四个 little-endian `int16` 读取，再乘 `0.0001` 得到四元数分量并归一化。
-
-### UART 回退和探针
-
-默认先按 `921600` 接收。启动宽限期后若没有合法 HI91 帧，只重配主控 UART 到 `115200`，并可选发送只读查询 `LOG VERSION`、`LOG COMCONFIG`。这些探针不保存配置、不执行 FRESET；Bootloader REBOOT 是单次、宏控制的恢复路径。
+两条总线只接收标准帧 `0x488`，数据区为四个 little-endian `int16` 四元数分量，缩放系数为 `0.0001`。CAN 接收器只允许 8 字节数据帧进入 FIFO0，应用层再次检查 IDE、ID、RTR 和 DLC。
 
 ## 8. RTT 和 MATLAB
 
@@ -223,7 +207,7 @@ MATLAB 工具只负责读取 RTT 或串口字节、拆帧和显示，不会复�
 1. `apps/arm_imu/robot.cmake`：先看硬件接口、长度、超时和调试宏；
 2. `single_board/robot_control.c`：看 APP 入口和按键注册；
 3. `single_board/dual_imu.c`：看线程、有效性、LED、标零和发布；
-4. `single_board/hl04.c`：看 UART 状态机、CAN 过滤和序列锁；
+4. `single_board/hl04.c`：看 CAN1/CAN2 过滤、四元数解码和序列锁；
 5. `single_board/onboard_imu.c`：看 BMI088/INS 快照；
 6. `single_board/pose_solver.c`：看相对旋转和三段位置；
 7. `single_board/arm_ik.c`：先看 `arm_ik_solve_protocol()`，再看 FK、Jacobian、DLS；

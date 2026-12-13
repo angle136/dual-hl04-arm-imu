@@ -119,7 +119,7 @@ static void arm_dual_imu_calculate(Arm_Dual_Imu_Context_t *context)
 {
     Arm_Dual_Imu_State_t  *state = &context->state;
     const ULONG            now   = tx_time_get();
-    Arm_Hl04_Uart_Data_t   upper_data = {0};
+    Arm_Hl04_Can_Data_t    upper_data = {0};
     Arm_Hl04_Can_Data_t    forearm_data = {0};
     Arm_Onboard_Imu_Data_t hand_data = {0};
     Arm_Hl04_Stats_t       stats = {0};
@@ -212,7 +212,7 @@ static void arm_dual_imu_task_entry(ULONG thread_input)
  * @brief 初始化双 HL04、手背 BMI088 适配层、共享状态和解算线程。
  * @param 无。
  * @retval 无。
- * @note 调用关系：由 robot_control_init() 调用；依次初始化求解状态、USART1 DMA 接收、CAN2 接收和 ThreadX 工作线程，任一步失败即停止后续初始化。
+ * @note 调用关系：由 robot_control_init() 调用；依次初始化 CAN1/CAN2 接收和 ThreadX 工作线程，任一步失败即停止后续初始化。
  */
 void arm_dual_imu_init(void)
 {
@@ -233,8 +233,8 @@ void arm_dual_imu_init(void)
         return;
     }
 
-    LOG_I("3 IMUs ready: UART=%lu CAN=0x%03X BMI088, L=%.3f/%.3f/%.3f m, zero=%u", (unsigned long)ARM_DUAL_IMU_UART_BAUD,
-          (unsigned)ARM_DUAL_IMU_CAN_RX_ID, (double)ARM_IMU_UPPER_LENGTH_M, (double)ARM_IMU_FOREARM_LENGTH_M, (double)ARM_IMU_HAND_LENGTH_M,
+    LOG_I("3 IMUs ready: CAN1/CAN2=0x%03X BMI088, L=%.3f/%.3f/%.3f m, zero=%u", (unsigned)ARM_DUAL_IMU_CAN_RX_ID,
+          (double)ARM_IMU_UPPER_LENGTH_M, (double)ARM_IMU_FOREARM_LENGTH_M, (double)ARM_IMU_HAND_LENGTH_M,
           (unsigned)ARM_DUAL_IMU_AUTO_ZERO_ENABLE);
 }
 
