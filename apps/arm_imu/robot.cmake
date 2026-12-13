@@ -13,6 +13,10 @@ set(ARM_DUAL_IMU_ENABLE             1)
 # 两条物理总线相互隔离，因此可以使用相同的标准帧 ID。
 set(ARM_DUAL_IMU_CAN_RX_ID          0x488)
 set(ARM_DUAL_IMU_CAN_PRESCALER      6)
+# 临时 CAN1 总线嗅探：放行所有帧并限频打印原始 ID/数据，定位大臂实际 CAN ID。
+set(ARM_DUAL_IMU_CAN1_SNIFF_ENABLE  1)
+set(ARM_DUAL_IMU_CAN1_SNIFF_PERIOD_MS 100)
+set(ARM_DUAL_IMU_CAN1_SNIFF_BURST   32)
 set(ARM_DUAL_IMU_TASK_STACK_SIZE    2048)
 set(ARM_DUAL_IMU_TASK_PRIORITY      11)
 # 七轴数值 IK 目标 50 Hz；每次最多 20 次迭代，不追加多初值重试，实机耗时待验证。

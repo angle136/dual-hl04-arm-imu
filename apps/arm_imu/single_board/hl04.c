@@ -27,6 +27,16 @@
 #define ARM_HL04_CAN_FILTER_BANK  14U
 #define ARM_HL04_CAN_FIFO_DEPTH    3U
 
+#ifndef ARM_DUAL_IMU_CAN1_SNIFF_ENABLE
+#define ARM_DUAL_IMU_CAN1_SNIFF_ENABLE 0
+#endif
+#ifndef ARM_DUAL_IMU_CAN1_SNIFF_PERIOD_MS
+#define ARM_DUAL_IMU_CAN1_SNIFF_PERIOD_MS 100U
+#endif
+#ifndef ARM_DUAL_IMU_CAN1_SNIFF_BURST
+#define ARM_DUAL_IMU_CAN1_SNIFF_BURST 32U
+#endif
+
 typedef enum
 {
     HL04_WAIT_HEADER_0 = 0,
@@ -83,6 +93,35 @@ static volatile Arm_Hl04_Uart_Data_t      g_upper_hl04_uart_data;
 static volatile Arm_Hl04_Uart_Raw_Frame_t g_upper_hl04_uart_raw_frame;
 volatile Arm_Hl04_Can_Data_t             g_upper_hl04_can_data;
 volatile Arm_Hl04_Can_Data_t       g_forearm_hl04_can_data;
+
+#if (ARM_DUAL_IMU_CAN1_SNIFF_ENABLE != 0)
+static uint32_t g_can1_sniff_frame_count;
+static ULONG    g_can1_sniff_last_log_tick;
+
+/**
+ * @brief 以限频方式输出 CAN1 原始帧，便于确认大臂实际使用的 ID 和帧格式。
+ * @param header HAL 读取到的 CAN 帧头。
+ * @param bytes CAN 数据区，最多 8 字节。
+ * @retval 无。
+ * @note 前若干帧全部输出，随后按配置周期输出；嗅探只用于诊断，不参与姿态解算。
+ */
+static void arm_hl04_can1_sniff_log(const CAN_RxHeaderTypeDef *header, const uint8_t *bytes)
+{
+    if (header == NULL || bytes == NULL) return;
+
+    g_can1_sniff_frame_count++;
+    ULONG now = tx_time_get();
+    if (g_can1_sniff_frame_count > ARM_DUAL_IMU_CAN1_SNIFF_BURST &&
+        (now - g_can1_sniff_last_log_tick) < ARM_DUAL_IMU_CAN1_SNIFF_PERIOD_MS)
+        return;
+
+    uint32_t frame_id = header->IDE == CAN_ID_STD ? header->StdId : header->ExtId;
+    g_can1_sniff_last_log_tick = now;
+    LOG_W("CAN1 SNIFF #%lu id=0x%08lX ide=%u rtr=%u dlc=%u data=%02X %02X %02X %02X %02X %02X %02X %02X",
+          (unsigned long)g_can1_sniff_frame_count, (unsigned long)frame_id, (unsigned)header->IDE,
+          (unsigned)header->RTR, (unsigned)header->DLC, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]);
+}
+#endif
 
 /**
  * @brief 从 HL04 小端字节流读取一个 float。
@@ -453,10 +492,11 @@ static void arm_hl04_can_decode(volatile Arm_Hl04_Can_Data_t *published, volatil
  * @brief 初始化一路 HL04 CAN 和精确接收滤波器。
  * @param can 要初始化的 CAN 控制器。
  * @param filter_bank 该控制器使用的 bxCAN 过滤器 bank。
+ * @param accept_all 非零时取消 ID 掩码，用于 CAN1 临时嗅探。
  * @return 1 表示 CAN 初始化、滤波器配置和启动全部成功，0 表示任一步骤失败。
  * @note 调用关系：仅由 arm_hl04_init() 调用。
  */
-static uint8_t arm_hl04_can_init(CAN_HandleTypeDef *can, uint8_t filter_bank)
+static uint8_t arm_hl04_can_init(CAN_HandleTypeDef *can, uint8_t filter_bank, uint8_t accept_all)
 {
     CAN_FilterTypeDef        filter = {
                .FilterMode           = CAN_FILTERMODE_IDMASK,
@@ -470,6 +510,14 @@ static uint8_t arm_hl04_can_init(CAN_HandleTypeDef *can, uint8_t filter_bank)
                .FilterMaskIdLow      = 0x0006U,
                .FilterActivation     = CAN_FILTER_ENABLE,
     };
+
+    if (accept_all != 0U)
+    {
+        filter.FilterIdHigh     = 0U;
+        filter.FilterIdLow      = 0U;
+        filter.FilterMaskIdHigh = 0U;
+        filter.FilterMaskIdLow  = 0U;
+    }
 
     can->Init.Prescaler = ARM_DUAL_IMU_CAN_PRESCALER;
     if (HAL_CAN_Init(can) != HAL_OK) return 0U;
@@ -502,6 +550,10 @@ static void arm_hl04_can_poll(CAN_HandleTypeDef *can, volatile Arm_Hl04_Can_Data
             (*frame_error_count)++;
             continue;
         }
+
+#if (ARM_DUAL_IMU_CAN1_SNIFF_ENABLE != 0)
+        if (can == BSP_CAN_HANDLE1) arm_hl04_can1_sniff_log(&rx_header, rx_data);
+#endif
 
         if (rx_header.IDE != CAN_ID_STD || rx_header.StdId != ARM_DUAL_IMU_CAN_RX_ID || rx_header.RTR != CAN_RTR_DATA ||
             rx_header.DLC != ARM_HL04_CAN_RAW_FRAME_SIZE)
@@ -587,12 +639,18 @@ uint8_t arm_hl04_init(void)
     memset((void *)&g_forearm_hl04_can_data, 0, sizeof(g_forearm_hl04_can_data));
     arm_hl04_parser_reset(&g_arm_hl04_context.parser);
 
-    if (arm_hl04_can_init(BSP_CAN_HANDLE1, 0U) == 0U)
+    if (arm_hl04_can_init(BSP_CAN_HANDLE1, 0U,
+#if (ARM_DUAL_IMU_CAN1_SNIFF_ENABLE != 0)
+                          1U
+#else
+                          0U
+#endif
+                          ) == 0U)
     {
         LOG_E("upper HL04 CAN1 init failed: rx_id=0x%08lX", (unsigned long)ARM_DUAL_IMU_CAN_RX_ID);
         return 0U;
     }
-    if (arm_hl04_can_init(BSP_CAN_HANDLE2, ARM_HL04_CAN_FILTER_BANK) == 0U)
+    if (arm_hl04_can_init(BSP_CAN_HANDLE2, ARM_HL04_CAN_FILTER_BANK, 0U) == 0U)
     {
         LOG_E("forearm HL04 CAN2 init failed: rx_id=0x%08lX", (unsigned long)ARM_DUAL_IMU_CAN_RX_ID);
         return 0U;
