@@ -11,13 +11,18 @@
 #define ARM_IK_MAX_ITERATIONS         ARM_DUAL_IMU_IK_MAX_ITERATIONS
 #define ARM_IK_DAMPING_MIN            0.025f
 #define ARM_IK_DAMPING_MAX            0.35f
-#define ARM_IK_POSITION_WEIGHT        20.0f /* 1 cm position error costs as much as 0.20 rad orientation error */
+#define ARM_IK_POSITION_WEIGHT        100.0f /* Red-line position is optimized before hand orientation. */
 #define ARM_IK_ROTATION_WEIGHT        1.0f
 #define ARM_IK_LINE_SEARCH_STEPS      4U
 #define ARM_IK_MAX_STEP_RAD           0.20f
-#define ARM_IK_MAX_OUTPUT_DELTA_RAD   0.10f
+#define ARM_IK_MAX_OUTPUT_DELTA_RAD   0.06f
+#define ARM_IK_MAX_OUTPUT_ACCEL_DELTA_RAD 0.09f /* Maximum change in a joint step per IK update, rad. */
+#define ARM_IK_CONTINUITY_PREDICTOR_WEIGHT 0.25f
 #define ARM_IK_POSITION_TOLERANCE_M   0.005f
 #define ARM_IK_ROTATION_TOLERANCE_RAD 0.025f
+#define ARM_IK_ORIENTATION_POSITION_SLACK_M 0.0001f
+#define ARM_IK_POSITION_SMOOTH_SLACK_M 0.001f
+#define ARM_IK_RECOVERY_SEEDS_PER_TICK 2U
 #define ARM_IK_SHOULDER_JOINT_INDEX   1U /* second revolute joint is the shoulder anchor */
 
 /* Protocol q is relative to the new arm's calibrated real zero. These signs
@@ -96,6 +101,9 @@ typedef struct
     float                      mapped_relative_rotation[3][3];
     float                      local_map_transpose[3][3];
     float                      mapped_human_position[3];
+    float                      continuity_target[ARM_IK_JOINT_COUNT];
+    float                      position_solution[ARM_IK_JOINT_COUNT];
+    float                      best_protocol[ARM_IK_JOINT_COUNT];
     float                      solution[ARM_IK_JOINT_COUNT];
     float                      error[6];
     float                      jacobian[6][ARM_IK_JOINT_COUNT];
@@ -109,7 +117,6 @@ typedef struct
     float                      trial_rotation_error;
     float                      position_error;
     float                      rotation_error;
-    float                      initial_cost;
     uint8_t                    iterations_used;
     float                      candidate_protocol[ARM_DUAL_IMU_PROTOCOL_DOF];
     float                      candidate_raw[ARM_DUAL_IMU_PROTOCOL_DOF];
@@ -147,6 +154,23 @@ static float arm_ik_vector_norm(const float vector[3])
     return sqrtf(vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]);
 }
 
+/**
+ * @brief Advance the small deterministic generator used for bounded IK recovery sampling.
+ * @param state Input/output nonzero 32-bit generator state.
+ * @return Next pseudo-random 32-bit value.
+ * @note The generator is deterministic and has constant, very low execution cost.
+ */
+static uint32_t arm_ik_random_next(uint32_t *state)
+{
+    uint32_t value = *state;
+    value ^= value << 13U;
+    value ^= value >> 17U;
+    value ^= value << 5U;
+    if (value == 0U) value = 0x6D2B79F5U;
+    *state = value;
+    return value;
+}
+
 static void arm_ik_rotation_error(const float target[3][3], const float actual[3][3], float error[3]);
 
 /**
@@ -174,11 +198,11 @@ static void arm_ik_pose_errors(const float target_position[3], const float targe
  * @return 非负加权平方代价。
  * @note 该代价用于阻尼最小二乘线搜索的候选步比较。
  */
-static float arm_ik_cost(const float error[6])
+static float arm_ik_cost(const float error[6], float rotation_weight)
 {
     const float position_cost = ARM_IK_POSITION_WEIGHT * ARM_IK_POSITION_WEIGHT *
                                 (error[0] * error[0] + error[1] * error[1] + error[2] * error[2]);
-    const float rotation_cost = ARM_IK_ROTATION_WEIGHT * ARM_IK_ROTATION_WEIGHT *
+    const float rotation_cost = rotation_weight * rotation_weight *
                                 (error[3] * error[3] + error[4] * error[4] + error[5] * error[5]);
     return position_cost + rotation_cost;
 }
@@ -395,17 +419,18 @@ static uint8_t arm_ik_solve_linear_7(float matrix[ARM_IK_JOINT_COUNT][ARM_IK_JOI
  * @note 每个更新步都经过有限次回溯，只有加权任务误差下降时才提交到 protocol_q。
  */
 static uint8_t arm_ik_iterative_solve(const float target_position[3], const float target_rotation[3][3], float protocol_q[ARM_IK_JOINT_COUNT],
-                                      Arm_IK_Workspace_t *workspace)
+                                      const float continuity_target[ARM_IK_JOINT_COUNT], float rotation_weight,
+                                      uint8_t iteration_limit, Arm_IK_Workspace_t *workspace)
 {
     workspace->iterations_used = 0U;
-    for (uint8_t iteration = 0U; iteration < ARM_IK_MAX_ITERATIONS; ++iteration)
+    for (uint8_t iteration = 0U; iteration < iteration_limit; ++iteration)
     {
         arm_ik_forward(protocol_q, &workspace->current, workspace->joint_axis, workspace->joint_origin, &workspace->forward);
         arm_ik_pose_errors(target_position, target_rotation, &workspace->current, workspace->error, &workspace->position_error,
                            &workspace->rotation_error);
-        if (iteration == 0U) workspace->initial_cost = arm_ik_cost(workspace->error);
         workspace->iterations_used = iteration;
-        if (workspace->position_error < ARM_IK_POSITION_TOLERANCE_M && workspace->rotation_error < ARM_IK_ROTATION_TOLERANCE_RAD) return 1U;
+        if (workspace->position_error < ARM_IK_POSITION_TOLERANCE_M &&
+            (rotation_weight <= 0.0f || workspace->rotation_error < ARM_IK_ROTATION_TOLERANCE_RAD)) return 1U;
         /* Count a DLS attempt even when its linear solve or line search fails. */
         workspace->iterations_used = (uint8_t)(iteration + 1U);
 
@@ -436,20 +461,26 @@ static uint8_t arm_ik_iterative_solve(const float target_position[3], const floa
                     workspace->normal[row][column] += ARM_IK_POSITION_WEIGHT * ARM_IK_POSITION_WEIGHT *
                                                        workspace->jacobian[axis][row] * workspace->jacobian[axis][column];
                 for (uint8_t axis = 3U; axis < 6U; ++axis)
-                    workspace->normal[row][column] += ARM_IK_ROTATION_WEIGHT * ARM_IK_ROTATION_WEIGHT *
+                    workspace->normal[row][column] += rotation_weight * rotation_weight *
                                                        workspace->jacobian[axis][row] * workspace->jacobian[axis][column];
             }
             for (uint8_t axis = 0U; axis < 3U; ++axis)
                 workspace->rhs[row] += ARM_IK_POSITION_WEIGHT * ARM_IK_POSITION_WEIGHT * workspace->jacobian[axis][row] * workspace->error[axis];
             for (uint8_t axis = 3U; axis < 6U; ++axis)
-                workspace->rhs[row] += ARM_IK_ROTATION_WEIGHT * ARM_IK_ROTATION_WEIGHT * workspace->jacobian[axis][row] * workspace->error[axis];
+                workspace->rhs[row] += rotation_weight * rotation_weight * workspace->jacobian[axis][row] * workspace->error[axis];
         }
 
         const float damping = arm_ik_adaptive_damping(workspace->normal);
-        for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint) workspace->normal[joint][joint] += damping * damping;
+        for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint)
+        {
+            const float damping_squared = damping * damping;
+            workspace->normal[joint][joint] += damping_squared;
+            workspace->rhs[joint] += damping_squared * ARM_IK_CONTINUITY_PREDICTOR_WEIGHT *
+                                     (continuity_target[joint] - protocol_q[joint]);
+        }
 
         if (arm_ik_solve_linear_7(workspace->normal, workspace->rhs, workspace->step) == 0U) return 0U;
-        const float current_cost = arm_ik_cost(workspace->error);
+        const float current_cost = arm_ik_cost(workspace->error, rotation_weight);
         float maximum_step = ARM_IK_MAX_STEP_RAD;
         for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint)
         {
@@ -468,7 +499,7 @@ static uint8_t arm_ik_iterative_solve(const float target_position[3], const floa
                            &workspace->trial_forward);
             arm_ik_pose_errors(target_position, target_rotation, &workspace->trial_forward.current, workspace->trial_error,
                                &workspace->trial_position_error, &workspace->trial_rotation_error);
-            if (arm_ik_cost(workspace->trial_error) < current_cost)
+            if (arm_ik_cost(workspace->trial_error, rotation_weight) < current_cost)
             {
                 memcpy(protocol_q, workspace->trial_solution, sizeof(workspace->trial_solution));
                 accepted = 1U;
@@ -482,8 +513,128 @@ static uint8_t arm_ik_iterative_solve(const float target_position[3], const floa
     arm_ik_forward(protocol_q, &workspace->current, workspace->joint_axis, workspace->joint_origin, &workspace->forward);
     arm_ik_pose_errors(target_position, target_rotation, &workspace->current, workspace->error, &workspace->position_error,
                        &workspace->rotation_error);
-    workspace->iterations_used = ARM_IK_MAX_ITERATIONS;
-    return (workspace->position_error < ARM_IK_POSITION_TOLERANCE_M && workspace->rotation_error < ARM_IK_ROTATION_TOLERANCE_RAD) ? 1U : 0U;
+    return (workspace->position_error < ARM_IK_POSITION_TOLERANCE_M &&
+            (rotation_weight <= 0.0f || workspace->rotation_error < ARM_IK_ROTATION_TOLERANCE_RAD)) ? 1U : 0U;
+}
+
+/**
+ * @brief Rate-limit a solved configuration and keep the best bounded output.
+ * @param reference Previous accepted protocol joint configuration.
+ * @param solution Unrestricted IK candidate configuration.
+ * @param target_position Desired J7 rotation-center position.
+ * @param target_rotation Desired J7 orientation.
+ * @param allow_orientation_tie Allow a small position slack when orientation improves.
+ * @param candidate Output protocol configuration after rate limiting.
+ * @param position_error Output J7 position error for the candidate.
+ * @param rotation_error Output J7 orientation error for the candidate.
+ * @param workspace Static IK scratch buffers.
+ * @retval 无。
+ * @note All joints share one scale factor, preserving the solved joint-space direction.
+ */
+static void arm_ik_limit_candidate(const float reference[ARM_IK_JOINT_COUNT], const float solution[ARM_IK_JOINT_COUNT],
+                                  const float target_position[3], const float target_rotation[3][3], uint8_t allow_orientation_tie,
+                                  float candidate[ARM_IK_JOINT_COUNT], float *position_error, float *rotation_error,
+                                  Arm_IK_Workspace_t *workspace)
+{
+    memcpy(candidate, reference, sizeof(workspace->candidate_protocol));
+    arm_ik_forward(reference, &workspace->current, workspace->joint_axis, workspace->joint_origin, &workspace->forward);
+    arm_ik_pose_errors(target_position, target_rotation, &workspace->current, workspace->error, position_error, rotation_error);
+
+    float maximum_delta = ARM_IK_MAX_OUTPUT_DELTA_RAD;
+    for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint)
+    {
+        const float delta = fabsf(solution[joint] - reference[joint]);
+        if (delta > maximum_delta) maximum_delta = delta;
+    }
+
+    for (uint8_t backtrack = 0U; backtrack < ARM_IK_LINE_SEARCH_STEPS; ++backtrack)
+    {
+        const float scale = (ARM_IK_MAX_OUTPUT_DELTA_RAD / maximum_delta) / (float)(1U << backtrack);
+        for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint)
+        {
+            workspace->trial_solution[joint] = arm_ik_clamp_protocol_joint(
+                joint, reference[joint] + scale * (solution[joint] - reference[joint]));
+        }
+        arm_ik_forward(workspace->trial_solution, &workspace->trial_forward.current, workspace->joint_axis,
+                       workspace->joint_origin, &workspace->trial_forward);
+        arm_ik_pose_errors(target_position, target_rotation, &workspace->trial_forward.current, workspace->trial_error,
+                           &workspace->trial_position_error, &workspace->trial_rotation_error);
+
+        const uint8_t position_improved =
+            workspace->trial_position_error < (*position_error - 1.0e-6f);
+        const uint8_t orientation_improved =
+            allow_orientation_tie != 0U &&
+            workspace->trial_position_error <= (*position_error + ARM_IK_ORIENTATION_POSITION_SLACK_M) &&
+            workspace->trial_rotation_error < (*rotation_error - 1.0e-5f);
+        if (position_improved != 0U || orientation_improved != 0U)
+        {
+            memcpy(candidate, workspace->trial_solution, sizeof(workspace->candidate_protocol));
+            *position_error = workspace->trial_position_error;
+            *rotation_error = workspace->trial_rotation_error;
+        }
+    }
+}
+
+/**
+ * @brief 对连续逆解输出施加二阶关节增量限制。
+ * @param context 输入输出 IK 上下文，保存上一次实际发布的关节增量。
+ * @param candidate 输入输出当前待发布协议角候选。
+ * @param target_position 目标 J7 旋转中心位置，单位 m。
+ * @param target_rotation 目标 J7 姿态。
+ * @param position_error 输入输出候选红线位置误差，单位 m。
+ * @param rotation_error 输入输出候选姿态误差，单位 rad。
+ * @param workspace 静态 IK 工作区。
+ * @retval 无。
+ * @note 限制相邻控制周期的关节增量变化，并以实际 FK 红线误差复核平滑结果。
+ */
+static void arm_ik_smooth_output(Arm_Ik_Context_t *context, float candidate[ARM_IK_JOINT_COUNT],
+                                 const float target_position[3], const float target_rotation[3][3],
+                                 float *position_error, float *rotation_error, Arm_IK_Workspace_t *workspace)
+{
+    float maximum_delta = ARM_IK_MAX_OUTPUT_DELTA_RAD;
+    for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint)
+    {
+        const float desired_delta = candidate[joint] - context->previous_protocol_target[joint];
+        const float minimum_delta = context->previous_protocol_delta[joint] - ARM_IK_MAX_OUTPUT_ACCEL_DELTA_RAD;
+        const float maximum_allowed_delta = context->previous_protocol_delta[joint] + ARM_IK_MAX_OUTPUT_ACCEL_DELTA_RAD;
+        const float limited_delta = arm_imu_math_clampf(desired_delta, minimum_delta, maximum_allowed_delta);
+        workspace->trial_solution[joint] = arm_ik_clamp_protocol_joint(
+            joint, context->previous_protocol_target[joint] + limited_delta);
+        const float actual_delta = fabsf(workspace->trial_solution[joint] - context->previous_protocol_target[joint]);
+        if (actual_delta > maximum_delta) maximum_delta = actual_delta;
+    }
+
+    /* Defensive guard if a future bound change causes the acceleration-limited
+     * point to exceed the first-order per-update joint step. */
+    if (maximum_delta > ARM_IK_MAX_OUTPUT_DELTA_RAD)
+    {
+        const float scale = ARM_IK_MAX_OUTPUT_DELTA_RAD / maximum_delta;
+        for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint)
+            workspace->trial_solution[joint] = context->previous_protocol_target[joint] +
+                                               scale * (workspace->trial_solution[joint] - context->previous_protocol_target[joint]);
+    }
+
+    arm_ik_forward(workspace->trial_solution, &workspace->trial_forward.current, workspace->joint_axis,
+                   workspace->joint_origin, &workspace->trial_forward);
+    arm_ik_pose_errors(target_position, target_rotation, &workspace->trial_forward.current, workspace->trial_error,
+                       &workspace->trial_position_error, &workspace->trial_rotation_error);
+    if (workspace->trial_position_error <= (*position_error + ARM_IK_POSITION_SMOOTH_SLACK_M))
+    {
+        memcpy(candidate, workspace->trial_solution, sizeof(workspace->candidate_protocol));
+        *position_error = workspace->trial_position_error;
+        *rotation_error = workspace->trial_rotation_error;
+    }
+    else
+    {
+        /* Do not bypass the acceleration bound when its limited candidate
+         * would materially worsen the red-line error. Hold the previous
+         * command for this cycle and let the next DLS update replan. */
+        memcpy(candidate, context->previous_protocol_target, sizeof(workspace->candidate_protocol));
+        arm_ik_forward(candidate, &workspace->current, workspace->joint_axis,
+                       workspace->joint_origin, &workspace->forward);
+        arm_ik_pose_errors(target_position, target_rotation, &workspace->current, workspace->error,
+                           position_error, rotation_error);
+    }
 }
 
 /**
@@ -498,6 +649,7 @@ void arm_ik_reset(Arm_Ik_Context_t *context)
     if (context == NULL) return;
     memset(context, 0, sizeof(*context));
     arm_imu_math_matrix_identity(context->neutral_target_rotation);
+    context->recovery_rng_state = 0xC001D00DU;
 
     Arm_IK_Workspace_t *workspace = &g_arm_ik_workspace;
     memset(workspace->solution, 0, sizeof(workspace->solution));
@@ -593,70 +745,134 @@ uint8_t arm_ik_solve_protocol(Arm_Ik_Context_t *context, const float position[3]
         context->robot_target_position[i] = context->reference_robot_shoulder_position[i] +
                                             context->position_scale * workspace->mapped_human_position[i];
 
-    memset(workspace->solution, 0, sizeof(workspace->solution));
-    if (context->have_previous_protocol_target != 0U)
-        memcpy(workspace->solution, context->previous_protocol_target, sizeof(workspace->solution));
-    context->last_attempt = 1U;
-    (void)arm_ik_iterative_solve(context->robot_target_position, context->robot_target_rotation, workspace->solution, workspace);
-    context->last_position_error_m   = workspace->position_error;
-    context->last_rotation_error_rad = workspace->rotation_error;
-    context->last_iterations         = workspace->iterations_used;
+    float previous_position_error = 0.0f;
+    float previous_rotation_error = 0.0f;
+    arm_ik_forward(context->previous_protocol_target, &workspace->current, workspace->joint_axis, workspace->joint_origin,
+                   &workspace->forward);
+    arm_ik_pose_errors(context->robot_target_position, context->robot_target_rotation, &workspace->current, workspace->error,
+                       &previous_position_error, &previous_rotation_error);
 
-    /* One local branch per update, with a total bound of MAX_ITERATIONS.
-     * Never multiply the sampling-thread workload with cold multi-seed retries. */
-    float maximum_delta = ARM_IK_MAX_OUTPUT_DELTA_RAD;
+    context->last_attempt = 1U;
+    uint16_t iterations_total = 0U;
     for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint)
     {
-        const float reference = context->have_previous_protocol_target != 0U ? context->previous_protocol_target[joint] : 0.0f;
-        if (!isfinite(workspace->solution[joint])) return 0U;
-        const float delta = fabsf(workspace->solution[joint] - reference);
-        if (delta > maximum_delta) maximum_delta = delta;
+        workspace->continuity_target[joint] = arm_ik_clamp_protocol_joint(
+            joint, context->previous_protocol_target[joint] + context->previous_protocol_delta[joint]);
+    }
+    memcpy(workspace->solution, context->previous_protocol_target, sizeof(workspace->solution));
+    (void)arm_ik_iterative_solve(context->robot_target_position, context->robot_target_rotation, workspace->solution,
+                                 workspace->continuity_target, 0.0f, ARM_IK_MAX_ITERATIONS, workspace);
+    iterations_total = workspace->iterations_used;
+    if (!isfinite(workspace->position_error)) return 0U;
+
+    arm_ik_limit_candidate(context->previous_protocol_target, workspace->solution, context->robot_target_position,
+                           context->robot_target_rotation, 0U, workspace->candidate_protocol,
+                           &workspace->position_error, &workspace->rotation_error, workspace);
+    memcpy(workspace->best_protocol, workspace->candidate_protocol, sizeof(workspace->best_protocol));
+    memcpy(workspace->position_solution, workspace->solution, sizeof(workspace->position_solution));
+    float best_position_error = workspace->position_error;
+    float best_rotation_error = workspace->rotation_error;
+
+    /* When the local continuous branch leaves a large red-line error, explore
+     * a small number of joint-limit-bounded seeds. Only the actual rate-limited
+     * J7 output is eligible to replace the continuous candidate. */
+    if (best_position_error > ARM_IK_POSITION_TOLERANCE_M)
+    {
+        for (uint8_t seed = 0U; seed < ARM_IK_RECOVERY_SEEDS_PER_TICK; ++seed)
+        {
+            for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint)
+            {
+                const uint32_t random_value = arm_ik_random_next(&context->recovery_rng_state);
+                const float fraction = (float)(random_value >> 8U) * (1.0f / 16777215.0f);
+                const float range = g_protocol_joint_max[joint] - g_protocol_joint_min[joint];
+                workspace->solution[joint] = arm_ik_clamp_protocol_joint(
+                    joint, g_protocol_joint_min[joint] + fraction * range);
+            }
+            (void)arm_ik_iterative_solve(context->robot_target_position, context->robot_target_rotation,
+                                         workspace->solution, workspace->continuity_target, 0.0f,
+                                         ARM_IK_MAX_ITERATIONS, workspace);
+            iterations_total = (uint16_t)(iterations_total + workspace->iterations_used);
+            if (isfinite(workspace->position_error))
+            {
+                arm_ik_limit_candidate(context->previous_protocol_target, workspace->solution, context->robot_target_position,
+                                       context->robot_target_rotation, 0U, workspace->candidate_protocol,
+                                       &workspace->position_error, &workspace->rotation_error, workspace);
+                if (workspace->position_error < (best_position_error - 1.0e-6f))
+                {
+                    memcpy(workspace->best_protocol, workspace->candidate_protocol, sizeof(workspace->best_protocol));
+                    memcpy(workspace->position_solution, workspace->solution, sizeof(workspace->position_solution));
+                    best_position_error = workspace->position_error;
+                    best_rotation_error = workspace->rotation_error;
+                    if (best_position_error < ARM_IK_POSITION_TOLERANCE_M) break;
+                }
+            }
+        }
     }
 
-    /* Scale the entire joint-space delta, preserving its direction. Check the
-     * actual rate-limited output, not just the internal solver's final pose. */
-    uint8_t output_accepted = 0U;
-    for (uint8_t backtrack = 0U; backtrack < ARM_IK_LINE_SEARCH_STEPS; ++backtrack)
+    /* Once the red-line objective is within tolerance, let the hand IMU
+     * improve J7 orientation only when the bounded output preserves that
+     * position accuracy. Position remains the primary task. */
+    if (best_position_error <= ARM_IK_POSITION_TOLERANCE_M &&
+        best_rotation_error > ARM_IK_ROTATION_TOLERANCE_RAD)
     {
-        const float scale = (ARM_IK_MAX_OUTPUT_DELTA_RAD / maximum_delta) / (float)(1U << backtrack);
-        for (uint8_t joint = 0U; joint < ARM_IK_JOINT_COUNT; ++joint)
+        memcpy(workspace->solution, workspace->position_solution, sizeof(workspace->solution));
+        (void)arm_ik_iterative_solve(context->robot_target_position, context->robot_target_rotation,
+                                     workspace->solution, workspace->continuity_target, ARM_IK_ROTATION_WEIGHT,
+                                     ARM_IK_MAX_ITERATIONS, workspace);
+        iterations_total = (uint16_t)(iterations_total + workspace->iterations_used);
+        if (isfinite(workspace->rotation_error))
         {
-            const float reference = context->have_previous_protocol_target != 0U ? context->previous_protocol_target[joint] : 0.0f;
-            workspace->candidate_protocol[joint] = arm_ik_clamp_protocol_joint(joint, reference + scale * (workspace->solution[joint] - reference));
-        }
-        arm_ik_forward(workspace->candidate_protocol, &workspace->current, workspace->joint_axis, workspace->joint_origin, &workspace->forward);
-        arm_ik_pose_errors(context->robot_target_position, context->robot_target_rotation, &workspace->current, workspace->error,
-                           &workspace->position_error, &workspace->rotation_error);
-        context->last_converged = (workspace->position_error < ARM_IK_POSITION_TOLERANCE_M &&
-                                   workspace->rotation_error < ARM_IK_ROTATION_TOLERANCE_RAD) ? 1U : 0U;
-        if (context->last_converged != 0U || arm_ik_cost(workspace->error) + 1.0e-8f < workspace->initial_cost)
-        {
-            output_accepted = 1U;
-            break;
+            arm_ik_limit_candidate(context->previous_protocol_target, workspace->solution, context->robot_target_position,
+                                   context->robot_target_rotation, 1U, workspace->candidate_protocol,
+                                   &workspace->position_error, &workspace->rotation_error, workspace);
+            if (workspace->position_error <= (best_position_error + ARM_IK_ORIENTATION_POSITION_SLACK_M) &&
+                workspace->position_error <= ARM_IK_POSITION_TOLERANCE_M &&
+                workspace->rotation_error < (best_rotation_error - 1.0e-5f))
+            {
+                memcpy(workspace->best_protocol, workspace->candidate_protocol, sizeof(workspace->best_protocol));
+                best_position_error = workspace->position_error;
+                best_rotation_error = workspace->rotation_error;
+            }
         }
     }
-    context->last_position_error_m = workspace->position_error;
-    context->last_rotation_error_rad = workspace->rotation_error;
-    if (output_accepted == 0U)
+
+    memcpy(workspace->candidate_protocol, workspace->best_protocol, sizeof(workspace->candidate_protocol));
+    arm_ik_smooth_output(context, workspace->candidate_protocol, context->robot_target_position,
+                         context->robot_target_rotation, &best_position_error, &best_rotation_error, workspace);
+    context->last_position_error_m = best_position_error;
+    context->last_rotation_error_rad = best_rotation_error;
+    context->last_converged = (best_position_error < ARM_IK_POSITION_TOLERANCE_M &&
+                               best_rotation_error < ARM_IK_ROTATION_TOLERANCE_RAD) ? 1U : 0U;
+    context->last_iterations = iterations_total > 255U ? 255U : (uint8_t)iterations_total;
+
+    if (best_position_error >= (previous_position_error - 1.0e-6f) &&
+        !(best_position_error <= ARM_IK_POSITION_TOLERANCE_M &&
+          best_rotation_error < (previous_rotation_error - 1.0e-5f)))
     {
-        /* Failure diagnostics also describe the held output, not a rejected trial. */
-        memset(workspace->candidate_protocol, 0, sizeof(workspace->candidate_protocol));
-        if (context->have_previous_protocol_target != 0U)
-            memcpy(workspace->candidate_protocol, context->previous_protocol_target, sizeof(workspace->candidate_protocol));
-        arm_ik_forward(workspace->candidate_protocol, &workspace->current, workspace->joint_axis, workspace->joint_origin, &workspace->forward);
-        arm_ik_pose_errors(context->robot_target_position, context->robot_target_rotation, &workspace->current, workspace->error,
-                           &context->last_position_error_m, &context->last_rotation_error_rad);
+        context->last_position_error_m = previous_position_error;
+        context->last_rotation_error_rad = previous_rotation_error;
+        context->last_converged = (previous_position_error < ARM_IK_POSITION_TOLERANCE_M &&
+                                   previous_rotation_error < ARM_IK_ROTATION_TOLERANCE_RAD) ? 1U : 0U;
+        memset(context->previous_protocol_delta, 0, sizeof(context->previous_protocol_delta));
         return 0U;
     }
+
     arm_ik_raw_from_protocol(workspace->candidate_protocol, workspace->candidate_raw);
     for (uint8_t i = 0U; i < ARM_DUAL_IMU_PROTOCOL_DOF; ++i)
     {
-        if (!isfinite(workspace->candidate_raw[i]) || !isfinite(workspace->candidate_protocol[i])) return 0U;
+        if (!isfinite(workspace->candidate_raw[i]) || !isfinite(workspace->candidate_protocol[i]))
+        {
+            memset(context->previous_protocol_delta, 0, sizeof(context->previous_protocol_delta));
+            return 0U;
+        }
     }
 
     /* 候选解完整通过校验后再同时提交，失败路径不会污染上一帧有效输出。 */
     memcpy(protocol_target, workspace->candidate_protocol, sizeof(workspace->candidate_protocol));
     memcpy(raw_target, workspace->candidate_raw, sizeof(workspace->candidate_raw));
+    for (uint8_t i = 0U; i < ARM_IK_JOINT_COUNT; ++i)
+        context->previous_protocol_delta[i] = workspace->candidate_protocol[i] -
+                                              context->previous_protocol_target[i];
     memcpy(context->previous_protocol_target, workspace->candidate_protocol, sizeof(context->previous_protocol_target));
     context->have_previous_protocol_target = 1U;
     if (wrist_pitch_rad != NULL) *wrist_pitch_rad = workspace->candidate_protocol[6];

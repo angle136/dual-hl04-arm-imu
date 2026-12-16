@@ -16,6 +16,8 @@ typedef struct
     float   robot_target_position[3];
     float   robot_target_rotation[3][3];
     float   previous_protocol_target[ARM_DUAL_IMU_PROTOCOL_DOF];
+    float   previous_protocol_delta[ARM_DUAL_IMU_PROTOCOL_DOF];
+    uint32_t recovery_rng_state;
     float   last_position_error_m;
     float   last_rotation_error_rad;
     uint8_t neutral_reference_valid;
