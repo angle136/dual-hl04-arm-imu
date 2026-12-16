@@ -28,6 +28,7 @@
 #define ARM_IMU_DEBUG_TASK_PRIORITY       20U
 #define ARM_IMU_DEBUG_FRAME_HEADER        0xAAU
 #define ARM_IMU_DEBUG_FRAME_PAYLOAD_SIZE  36U
+#define ARM_IMU_DEBUG_POSE_CAPACITY       256U
 #define ARM_IMU_DEBUG_FRAME_SIZE          40U
 #define ARM_IMU_DEBUG_FRAME_TAIL          0xFFU
 #define ARM_IMU_DEBUG_STATUS_HOLD_CURRENT 0x01U
@@ -36,7 +37,7 @@
 static TX_THREAD                  g_arm_imu_debug_thread;
 APPS_STACK_SECTION static uint8_t g_arm_imu_debug_stack[ARM_IMU_DEBUG_TASK_STACK_SIZE];
 static Arm_Dual_Imu_State_t       g_arm_imu_debug_state;
-static char                        g_arm_imu_debug_pose_line[256];
+static char g_arm_imu_debug_pose_line[ARM_IMU_DEBUG_POSE_CAPACITY + ARM_IMU_DEBUG_FRAME_SIZE];
 
 #if (ARM_IMU_DEBUG_RTT_ENABLE != 0)
 static uint8_t g_arm_imu_debug_rtt_buffer[ARM_IMU_DEBUG_RTT_BUFFER_SIZE];
@@ -161,15 +162,21 @@ static void arm_imu_debug_log_status(const Arm_Dual_Imu_State_t *state)
 /**
  * @brief 输出 MATLAB 可解析的 ARMPOSE 文本帧。
  * @param state 输入一致的三 IMU 状态快照。
- * @retval 无。
- * @note 调用关系：由调试线程按流输出周期调用；优先输出校准后的相对旋转，位姿无效时退回传感器原始四元数。
+ * @return 文本行字节数，格式化失败返回 0。
+ * @note 有效跟踪时使用本次 IK 输入快照。尚未标零或离线时仍保留原始姿态输出。
  */
-static void arm_imu_debug_log_matlab_pose(const Arm_Dual_Imu_State_t *state)
+static unsigned arm_imu_debug_log_matlab_pose(const Arm_Dual_Imu_State_t *state)
 {
     float upper_pose_quaternion[4];
     float forearm_pose_quaternion[4];
     float hand_pose_quaternion[4];
-    if (state->pose_valid != 0U)
+    if (state->pose_valid != 0U && state->ik_valid != 0U)
+    {
+        arm_imu_debug_rotation_to_quaternion(state->ik_input_rotation[0], upper_pose_quaternion);
+        arm_imu_debug_rotation_to_quaternion(state->ik_input_rotation[1], forearm_pose_quaternion);
+        arm_imu_debug_rotation_to_quaternion(state->ik_input_rotation[2], hand_pose_quaternion);
+    }
+    else if (state->pose_valid != 0U)
     {
         arm_imu_debug_rotation_to_quaternion(state->upper_rotation, upper_pose_quaternion);
         arm_imu_debug_rotation_to_quaternion(state->forearm_rotation, forearm_pose_quaternion);
@@ -196,7 +203,7 @@ static void arm_imu_debug_log_matlab_pose(const Arm_Dual_Imu_State_t *state)
     }
 
     /* 前 13 个字段保持旧协议顺序；手背有效位和四元数只追加在尾部。 */
-    int pose_length = snprintf(g_arm_imu_debug_pose_line, sizeof(g_arm_imu_debug_pose_line),
+    int pose_length = snprintf(g_arm_imu_debug_pose_line, ARM_IMU_DEBUG_POSE_CAPACITY,
                                 "ARMPOSE,%lu,%u,%u,%u,%lu,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%u,%ld,%ld,%ld,%ld\r\n",
                                 (unsigned long)state->sequence, (unsigned)state->upper_imu_valid, (unsigned)state->forearm_imu_valid,
                                 (unsigned)state->calibrated, (unsigned long)state->zero_count, (long)upper_quaternion[0],
@@ -204,28 +211,20 @@ static void arm_imu_debug_log_matlab_pose(const Arm_Dual_Imu_State_t *state)
                                 (long)forearm_quaternion[1], (long)forearm_quaternion[2], (long)forearm_quaternion[3],
                                 (unsigned)state->hand_imu_valid, (long)hand_quaternion[0], (long)hand_quaternion[1], (long)hand_quaternion[2],
                                 (long)hand_quaternion[3]);
-    if (pose_length > 0 && (size_t)pose_length < sizeof(g_arm_imu_debug_pose_line))
-    {
-        /* 保留 Channel 0 兼容输出；MATLAB 新工具改读独立 Channel 2。 */
-        LOG_RAW("%s", g_arm_imu_debug_pose_line);
-#if (ARM_IMU_DEBUG_RTT_ENABLE != 0)
-        if (g_arm_imu_debug_pose_rtt_ready != 0U)
-            (void)SEGGER_RTT_Write(ARM_IMU_DEBUG_POSE_RTT_CHANNEL, g_arm_imu_debug_pose_line, (unsigned)pose_length);
-#endif
-    }
+    if (pose_length <= 0 || (unsigned)pose_length >= ARM_IMU_DEBUG_POSE_CAPACITY) return 0U;
+    LOG_RAW("%s", g_arm_imu_debug_pose_line);
+    return (unsigned)pose_length;
 }
 
 #if (ARM_IMU_DEBUG_RTT_ENABLE != 0)
 /**
- * @brief 通过 SEGGER RTT 发布兼容板间协议格式的七轴协议角帧。
- * @param state 输入一致的三 IMU 状态快照。
- * @retval 无。
- * @note 调用关系：由调试线程在 RTT 启用时调用；逆解暂时无效时保持并发送最后一个有效协议角目标。
+ * @brief 组装与板间协议兼容的七轴二进制帧。
+ * @param state 与 ARMPOSE 来自同一次读取的状态快照。
+ * @return 帧长度，在线但没有有效标零输出时返回 0。
+ * @note 逆解暂时无效时保持最后一个有效协议角并设置 HOLD 状态。
  */
-static void arm_imu_debug_stream_joint_frame(const Arm_Dual_Imu_State_t *state)
+static unsigned arm_imu_debug_build_joint_frame(const Arm_Dual_Imu_State_t *state)
 {
-    if (g_arm_imu_debug_rtt_ready == 0U) return;
-
     const uint8_t all_imu_online = (state->upper_imu_valid != 0U && state->forearm_imu_valid != 0U && state->hand_imu_valid != 0U) ? 1U : 0U;
     if (g_arm_imu_debug_joint_zero_count != state->zero_count)
     {
@@ -239,7 +238,7 @@ static void arm_imu_debug_stream_joint_frame(const Arm_Dual_Imu_State_t *state)
         g_arm_imu_debug_have_valid_joint = 1U;
     }
     /* 在线但尚未标零或尚无可达解时，不发默认零角；掉线时始终发送保持位。 */
-    if (all_imu_online != 0U && (state->calibrated == 0U || g_arm_imu_debug_have_valid_joint == 0U)) return;
+    if (all_imu_online != 0U && (state->calibrated == 0U || g_arm_imu_debug_have_valid_joint == 0U)) return 0U;
 
     float payload[8] = {0.0f};
     if (g_arm_imu_debug_have_valid_joint != 0U)
@@ -255,12 +254,26 @@ static void arm_imu_debug_stream_joint_frame(const Arm_Dual_Imu_State_t *state)
     memcpy(&g_arm_imu_debug_frame[3U + sizeof(payload)], &status, sizeof(status));
     g_arm_imu_debug_frame[ARM_IMU_DEBUG_FRAME_SIZE - 1U] = ARM_IMU_DEBUG_FRAME_TAIL;
 
-    (void)SEGGER_RTT_Write(ARM_IMU_DEBUG_RTT_CHANNEL, g_arm_imu_debug_frame, sizeof(g_arm_imu_debug_frame));
-    /* Mirror the exact same snapshot on the pose channel.  The integrated
-     * MATLAB viewer can then read ARMPOSE text and J1~J7 frames through one
-     * RTT Logger connection, avoiding two independent probe owners. */
-    if (g_arm_imu_debug_pose_rtt_ready != 0U && ARM_IMU_DEBUG_POSE_RTT_CHANNEL != ARM_IMU_DEBUG_RTT_CHANNEL)
-        (void)SEGGER_RTT_Write(ARM_IMU_DEBUG_POSE_RTT_CHANNEL, g_arm_imu_debug_frame, sizeof(g_arm_imu_debug_frame));
+    return sizeof(g_arm_imu_debug_frame);
+}
+
+/**
+ * @brief 保持通道 1 的关节帧格式，在通道 2 一次写入文本行和同周期的二进制帧。
+ * @param state 本轮遥测状态快照。
+ * @param pose_length 已格式化的 ARMPOSE 行长度。
+ * @retval 无。
+ * @note NO_BLOCK_SKIP 缓冲区空间不足时整组跳过，避免只发出姿态或关节中的一半。
+ */
+static void arm_imu_debug_stream_snapshot(const Arm_Dual_Imu_State_t *state, unsigned pose_length)
+{
+    const unsigned joint_length = arm_imu_debug_build_joint_frame(state);
+    if (g_arm_imu_debug_rtt_ready != 0U && joint_length != 0U)
+        (void)SEGGER_RTT_Write(ARM_IMU_DEBUG_RTT_CHANNEL, g_arm_imu_debug_frame, joint_length);
+
+    if (g_arm_imu_debug_pose_rtt_ready == 0U || pose_length == 0U ||
+        ARM_IMU_DEBUG_POSE_RTT_CHANNEL == ARM_IMU_DEBUG_RTT_CHANNEL) return;
+    memcpy(&g_arm_imu_debug_pose_line[pose_length], g_arm_imu_debug_frame, joint_length);
+    (void)SEGGER_RTT_Write(ARM_IMU_DEBUG_POSE_RTT_CHANNEL, g_arm_imu_debug_pose_line, pose_length + joint_length);
 }
 #endif
 
@@ -280,9 +293,11 @@ static void arm_imu_debug_task_entry(ULONG thread_input)
         uint8_t snapshot_valid = arm_dual_imu_get_state(&g_arm_imu_debug_state);
         if (snapshot_valid != 0U)
         {
-            arm_imu_debug_log_matlab_pose(&g_arm_imu_debug_state);
+            const unsigned pose_length = arm_imu_debug_log_matlab_pose(&g_arm_imu_debug_state);
 #if (ARM_IMU_DEBUG_RTT_ENABLE != 0)
-            arm_imu_debug_stream_joint_frame(&g_arm_imu_debug_state);
+            arm_imu_debug_stream_snapshot(&g_arm_imu_debug_state, pose_length);
+#else
+            (void)pose_length;
 #endif
         }
         if (status_elapsed_ticks >= ARM_IMU_DEBUG_STATUS_PERIOD_TICKS)

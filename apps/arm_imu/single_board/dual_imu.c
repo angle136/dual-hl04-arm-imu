@@ -181,6 +181,12 @@ static void arm_dual_imu_calculate(Arm_Dual_Imu_Context_t *context)
         state->ik_valid       = 0U;
         state->ik_converged   = 0U;
         state->protocol_valid = 0U;
+        if (context->pose_solver.calibrated != 0U && context->pose_solver.ik_due_immediately == 0U)
+        {
+            /* 恢复在线时仍沿用标零参考，立即从上次关节位置重新起步。 */
+            context->pose_solver.ik_due_immediately = 1U;
+            memset(context->pose_solver.arm_ik.previous_protocol_delta, 0, sizeof(context->pose_solver.arm_ik.previous_protocol_delta));
+        }
         arm_dual_imu_publish(state);
         return;
     }

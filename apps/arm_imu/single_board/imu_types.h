@@ -57,6 +57,10 @@ typedef struct
     float    ik_position_scale;
     uint8_t  ik_iterations;
     uint8_t  ik_attempt;
+#if (ARM_IMU_DEBUG_ENABLE != 0)
+    /* 与本次协议角配对的三个旋转矩阵。实时姿态在两次 IK 间仍会独立刷新。 */
+    float    ik_input_rotation[3][3][3];
+#endif
 } Arm_Dual_Imu_State_t;
 
 #endif /* _ARM_IMU_TYPES_H_ */

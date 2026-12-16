@@ -108,7 +108,17 @@ uint8_t arm_pose_solver_solve(Arm_Pose_Solver_t *solver, const float upper_raw[3
     state->protocol_valid        = solver->arm_ik.have_previous_protocol_target;
     if (state->ik_valid != 0U)
     {
+#if (ARM_IMU_DEBUG_ENABLE != 0)
+        memcpy(state->ik_input_rotation[0], state->upper_rotation, sizeof(state->upper_rotation));
+        memcpy(state->ik_input_rotation[1], state->forearm_rotation, sizeof(state->forearm_rotation));
+        memcpy(state->ik_input_rotation[2], state->hand_rotation, sizeof(state->hand_rotation));
+#endif
         memcpy(state->legacy_joint_target_rad, state->protocol_joint_target_rad, sizeof(state->legacy_joint_target_rad));
+    }
+    else
+    {
+        /* 无效帧保持上一次输出，恢复时从静止开始。 */
+        memset(solver->arm_ik.previous_protocol_delta, 0, sizeof(solver->arm_ik.previous_protocol_delta));
     }
     return 1U;
 }

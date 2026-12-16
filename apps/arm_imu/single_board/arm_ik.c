@@ -9,15 +9,17 @@
 #define ARM_IK_PI                     3.14159265358979323846f
 #define ARM_IK_JOINT_COUNT            ARM_DUAL_IMU_PROTOCOL_DOF
 #define ARM_IK_MAX_ITERATIONS         ARM_DUAL_IMU_IK_MAX_ITERATIONS
-#define ARM_IK_DAMPING                0.012f
+#define ARM_IK_DAMPING                0.008f
 #define ARM_IK_DAMPING_START_M        0.006f
 #define ARM_IK_DAMPING_GAIN           0.09f
 #define ARM_IK_EXTRA_DAMPING          0.070f
-#define ARM_IK_ROTATION_WEIGHT        0.012f /* m/rad */
+#define ARM_IK_ROTATION_WEIGHT        0.009f /* m/rad */
 #define ARM_IK_ROTATION_STEP_RAD      0.085f
 #define ARM_IK_MAX_OUTPUT_DELTA_RAD   0.060f
 #define ARM_IK_MAX_OUTPUT_ACCEL_DELTA_RAD 0.018f
-#define ARM_IK_CONTINUITY_PREDICTOR_WEIGHT 0.45f
+#define ARM_IK_CONTINUITY_PREDICTOR_WEIGHT 0.32f
+#define ARM_IK_FINE_RANGE_M           0.0015f
+#define ARM_IK_FINE_GAIN              0.25f
 #define ARM_IK_POSITION_TOLERANCE_M   0.005f
 #define ARM_IK_ROTATION_TOLERANCE_RAD 0.025f
 #define ARM_IK_SHOULDER_JOINT_INDEX   1U /* second revolute joint is the shoulder anchor */
@@ -367,6 +369,10 @@ static float arm_ik_braking_limit(float distance)
  */
 static void arm_ik_build_step(const Arm_Ik_Context_t *context, Arm_IK_Workspace_t *w)
 {
+    /* 小误差降低跟踪增益抑制静止抖动，越过 1.5 mm 即恢复全量跟踪。
+     * 保留非零增益，真实目标和最终 FK 的红线度量始终不变。 */
+    const float fine = fminf(1.0f, w->position_error / ARM_IK_FINE_RANGE_M);
+    const float position_gain = ARM_IK_FINE_GAIN + (1.0f - ARM_IK_FINE_GAIN) * fine;
     const float attitude_scale = w->rotation_error > ARM_IK_ROTATION_STEP_RAD ?
                                      ARM_IK_ROTATION_STEP_RAD / w->rotation_error : 1.0f;
     const float rotation_weight = ARM_IK_ROTATION_WEIGHT * ARM_IK_ROTATION_WEIGHT;
@@ -407,7 +413,7 @@ static void arm_ik_build_step(const Arm_Ik_Context_t *context, Arm_IK_Workspace_
         float rhs = damping_sq * ARM_IK_CONTINUITY_PREDICTOR_WEIGHT * context->previous_protocol_delta[i];
         for (uint8_t k = 0U; k < 3U; ++k)
         {
-            rhs += w->jacobian[k][i] * w->error[k] +
+            rhs += position_gain * w->jacobian[k][i] * w->error[k] +
                    rotation_weight * attitude_scale * w->jacobian[k + 3U][i] * w->error[k + 3U];
         }
         w->rhs[i] = rhs;
