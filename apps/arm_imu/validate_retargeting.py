@@ -94,12 +94,12 @@ LOW = array('g_protocol_joint_min')
 HIGH = array('g_protocol_joint_max')
 MOUNT = chunks(array('g_urdf_to_viewer_rotation'))
 MAP = chunks(array('g_human_to_robot_local'))
-WP = constant('ARM_IK_POSITION_WEIGHT')
-WR = constant('ARM_IK_ROTATION_WEIGHT')
+WP = 20.0  # Historical full-pose baseline (53157aa)
+WR = 1.0
 PTOL = constant('ARM_IK_POSITION_TOLERANCE_M')
 RTOL = constant('ARM_IK_ROTATION_TOLERANCE_RAD')
-MAX_STEP = constant('ARM_IK_MAX_STEP_RAD')
-MAX_OUTPUT = constant('ARM_IK_MAX_OUTPUT_DELTA_RAD')
+MAX_STEP = 0.20
+MAX_OUTPUT = 0.10
 CONFIG = (ROOT / 'robot.cmake').read_text(encoding='utf-8')
 ITERATIONS = int(re.search(r'set\(ARM_DUAL_IMU_IK_MAX_ITERATIONS\s+(\d+)', CONFIG)[1])
 NEUTRAL_J2_OFFSET = float(re.search(r'set\(ARM_IMU_NEUTRAL_J2_OFFSET_RAD\s+([-+0-9.eE]+)', CONFIG)[1])
@@ -160,7 +160,7 @@ def solve_linear(a, b):
 
 
 def track(previous, p, r):
-    """Reference of the bounded C update including output acceptance/limiting."""
+    """Legacy full-pose baseline for comparisons only. See validate_position_ik.py for current IK."""
     q = previous[:]
     initial = cost(residual(q,p,r))
     used = 0

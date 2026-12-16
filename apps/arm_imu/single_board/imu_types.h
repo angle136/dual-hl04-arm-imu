@@ -26,7 +26,7 @@ typedef struct
     uint8_t  calibrated;
     uint8_t  pose_valid;
     uint8_t  ik_valid;
-    uint8_t  ik_converged; /* 实际输出达到 5 mm / 0.025 rad；ik_valid 也允许误差下降的未收敛跟踪步。 */
+    uint8_t  ik_converged; /* 实际输出达到 5 mm / 0.025 rad；ik_valid 也允许受限跟踪、制动及静止步。 */
     uint8_t  protocol_valid;
     uint32_t zero_count;
     uint32_t upper_last_rx_tick;
