@@ -9,7 +9,11 @@
 /**
  * @brief 三 IMU 人体手臂映射结果。
  *
- * @note target_position_m / target_rotation 是三连杆手部位姿；robot_target_position_m 是零位对齐后的 J7 中心目标。
+ * @note upper/forearm/hand_rotation 分别是各自 IMU 相对按键零位的姿态，
+ *       与 matlab_imu_raw_pose 的棍状模型算法一致；它不是机械臂 URDF 零位。
+ *       target_position_m 是相对人体肩点的三段终点；robot_target_position_m
+ *       是以机器人第二关节旋转中心为肩锚点映射后的 J7 中心目标。人体按键标零
+ *       的水平前伸姿态对应协议 J2 + ARM_IMU_NEUTRAL_J2_OFFSET_RAD。
  * @note protocol_joint_target_rad 对应 new_arm 标定零位和 J1/J4/J5/J7 取反约定，单位 rad。
  */
 typedef struct

@@ -18,7 +18,8 @@ pending until all three IMU streams are valid. `Zero count` increments after the
 new zero pose is actually captured.
 
 The upper-arm, forearm, and hand frames are drawn side by side. Their ZYX Euler
-curves and `[w,x,y,z]` quaternions are relative to the latest software zero pose
-after calibration. New 18-field `ARMPOSE` records carry the hand BMI088 data;
+curves and `[w,x,y,z]` quaternions are each relative to that sensor's captured
+reference, matching the three-rod pose model. This sensor reference is separate
+from the robot URDF zero. New 18-field `ARMPOSE` records carry the hand BMI088 data;
 the parser still accepts the previous 11- and 13-field records. The raw sensor
 values remain available in the firmware's Ozone watch variables.

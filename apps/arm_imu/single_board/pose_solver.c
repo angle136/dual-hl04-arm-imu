@@ -23,7 +23,7 @@ void arm_pose_solver_init(Arm_Pose_Solver_t *solver)
 }
 
 /**
- * @brief 将当前三路 IMU 姿态捕获为伸直中立零位。
+ * @brief 将当前三路 IMU 姿态捕获为传感器参考零位。
  * @param solver 输入输出姿态求解器上下文，保存三路零位转置矩阵和校准状态。
  * @param upper_raw 输入大臂 IMU 当前原始旋转矩阵。
  * @param forearm_raw 输入前臂 HL04 当前原始旋转矩阵。
@@ -60,6 +60,10 @@ uint8_t arm_pose_solver_solve(Arm_Pose_Solver_t *solver, const float upper_raw[3
 {
     if (solver == NULL || upper_raw == NULL || forearm_raw == NULL || hand_raw == NULL || state == NULL || solver->calibrated == 0U) return 0U;
 
+    /* Match matlab_imu_raw_pose: each IMU is expressed relative to its own
+     * captured sensor reference.  The button pose is the human horizontal
+     * forward reference, so all three link vectors point along +X at zero.
+     * This sensor zero is not the robot's URDF/mechanical zero. */
     arm_imu_math_matrix_multiply(solver->upper_zero_transpose, upper_raw, state->upper_rotation);
     arm_imu_math_matrix_multiply(solver->forearm_zero_transpose, forearm_raw, state->forearm_rotation);
     arm_imu_math_matrix_multiply(solver->hand_zero_transpose, hand_raw, state->hand_rotation);

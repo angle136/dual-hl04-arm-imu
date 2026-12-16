@@ -33,20 +33,27 @@ URDF 基座先乘 MATLAB 同样的固定 `Rx(pi)` 安装旋转，最终显示为
 ## 3. 人体与机器人如何对齐
 
 ```text
-C = I（当前人体显示系与机器人显示系同轴）
-p_target = p_robot_zero + C * (p_hand - p_hand_zero)
-R_target = C * (Rh * Rh_zero^T) * C^T * R_robot_zero
+C 的 +X 列 = 机器人 IMU 中立姿态（协议 J2 +90°）时由 J2 肩点指向 J7 中心的单位向量
+C 的 +Z 列 = 尽量保持 MATLAB 显示系的 +Z 向上，并正交化后的方向
+C 的 +Y 列 = C 的 +Z × +X（保证右手系）
+p_robot_target = p_robot_shoulder_neutral + scale * C * p_hand_relative_to_human_shoulder
+R_robot_target = C * (Rh * Rh_zero^T) * C^T * R_robot_neutral
+scale = norm(p_J7_neutral - p_J2_neutral) / (0.204 + 0.120 + 0.090)
 ```
 
-标零时手部点锚定到机械臂标定零位的 J7 中心；之后按米 1:1 位移。人体肩点仍为原始连杆图原点，机器人基座原点由模型定义，两个原点不要求重合。没有按机器人臂展自动放大，也没有为位置另做一次轴对齐。
-
-三路传感器仍独立保存零位，模型默认每段沿各自局部 +X。实际标零应伸直三段，三块传感器的对应轴平行、方向一致。分别标成单位矩阵不能修复安装轴之间的未知外参；若姿态图本身方向不对，应先解决传感器安装/统一坐标，再调整 IK。
+人体肩点映射到机器人 IMU 中立姿态（协议 J2 +90°）时第二关节的旋转中心。固定旋转 `C` 用该
+中立姿态的 J2→J7 方向定义，并保持显示系 +Z 向上。此前把人体 +Z 映射到显示系 -Z，会让三段棍的高度及三个传感器的俯仰方向一起反转；现在改为同一个右手坐标变换，不对单个 IMU 单独取反。
+在该 URDF 下，`scale ≈ 0.896969`：按钮标零时三路姿态分别相对各自传感器零位，
+按 `matlab_imu_raw_pose` 的既有约定，三段会沿人体 +X 水平向前；经过 `C` 和尺度后，
+手背点与机器人中立 J7 中心重合。该传感器标零不会改写机器人自身的 URDF Q=0。
+MATLAB 的缩放控件默认从 URDF 重新计算该比例，控件手动改值只影响画面和误差诊断，
+不会向固件下发设置。
 
 ## 4. 解算与失败处理
 
 `pose_solver.c` 计算完整三段链，将手部位置和手背旋转传给 `arm_ik.c`。
 
-1. 按新 URDF 算七轴 FK，取 J7 中心与末端坐标系旋转。
+1. 按新 URDF 算七轴 FK，取 J7 中心、第二关节肩点与末端坐标系旋转。
 2. 构造 6×7 几何雅可比，位置部分为 `direction_i * axis_i × (p_end-p_i)`，旋转部分为 `direction_i * axis_i`。
 3. 用阻尼最小二乘解关节增量：`(JᵀWᵀWJ + λ²I)dq = JᵀWᵀWe`。
 4. 回溯试算只接受误差下降的内部步；最终限速后再次 FK 验收，再整组提交七轴。
@@ -72,7 +79,7 @@ R_target = C * (Rh * Rh_zero^T) * C^T * R_robot_zero
 
 ## 6. MATLAB 试用
 
-工作区双击 `new_matlab/new_arm/start_new_arm_imu.bat`，等价于 `new_arm_interactive('IMU')`。它与实物跟踪模式共用 RTT Channel 1 读取器和拆帧函数，但固定使用本页零位与方向，忽略并且不覆盖 `new_arm_calibration.mat`。此模式禁止用快捷键重新编辑机器人零位，避免显示模型与固件 FK 失配；IMU 标零仍用板子现有按键。
+工作区双击 `new_matlab/new_arm/start_new_arm_imu.bat`，等价于 `new_arm_interactive('IMU')`。IMU 模式读 RTT Channel 2：包含 `ARMPOSE` 文本与 Channel 1 J1～J7 帧的固件镜像；普通真实机械臂模式仍读 Channel 1。IMU 模式固定使用本页零位与方向，忽略并且不覆盖 `new_arm_calibration.mat`。界面快捷键是 MATLAB 模型标定，不等于板上 IMU 传感器标零；IMU 标零仍使用板上 KEY。按键标零的水平前伸姿态对应协议 J2 `+90°`，不是协议 q 全零；该偏置由 `ARM_IMU_NEUTRAL_J2_OFFSET_RAD` 统一配置。
 
 确认三路在线、按既定伸直姿态标零后，从小幅屈肘与手背转动开始，对照原始连杆图和新机器人，检查 J7 中心的位置变化与姿态误差。若连接失败，先关闭占用同一 J-Link 的 Ozone 或另一个 RTT Logger，不能同时让两个 MATLAB 窗口分别独占探针。
 

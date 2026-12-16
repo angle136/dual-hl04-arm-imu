@@ -27,7 +27,9 @@ typedef struct
 void arm_pose_solver_init(Arm_Pose_Solver_t *solver);
 
 /**
- * @brief 将当前三路 IMU 姿态捕获为中立零位。
+ * @brief 保存当前三路 IMU 的传感器参考姿态。
+ * @note 这不是机械臂 URDF 零位；三段姿态分别相对各自传感器零位计算，
+ *       与原始 MATLAB 三连杆显示约定一致。
  * @param solver 输入输出求解器上下文。
  * @param upper_raw 大臂原始旋转矩阵。
  * @param forearm_raw 前臂原始旋转矩阵。

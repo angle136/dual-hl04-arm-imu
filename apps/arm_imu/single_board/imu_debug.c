@@ -256,6 +256,11 @@ static void arm_imu_debug_stream_joint_frame(const Arm_Dual_Imu_State_t *state)
     g_arm_imu_debug_frame[ARM_IMU_DEBUG_FRAME_SIZE - 1U] = ARM_IMU_DEBUG_FRAME_TAIL;
 
     (void)SEGGER_RTT_Write(ARM_IMU_DEBUG_RTT_CHANNEL, g_arm_imu_debug_frame, sizeof(g_arm_imu_debug_frame));
+    /* Mirror the exact same snapshot on the pose channel.  The integrated
+     * MATLAB viewer can then read ARMPOSE text and J1~J7 frames through one
+     * RTT Logger connection, avoiding two independent probe owners. */
+    if (g_arm_imu_debug_pose_rtt_ready != 0U && ARM_IMU_DEBUG_POSE_RTT_CHANNEL != ARM_IMU_DEBUG_RTT_CHANNEL)
+        (void)SEGGER_RTT_Write(ARM_IMU_DEBUG_POSE_RTT_CHANNEL, g_arm_imu_debug_frame, sizeof(g_arm_imu_debug_frame));
 }
 #endif
 

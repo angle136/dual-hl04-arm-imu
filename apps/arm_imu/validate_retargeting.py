@@ -102,6 +102,7 @@ MAX_STEP = constant('ARM_IK_MAX_STEP_RAD')
 MAX_OUTPUT = constant('ARM_IK_MAX_OUTPUT_DELTA_RAD')
 CONFIG = (ROOT / 'robot.cmake').read_text(encoding='utf-8')
 ITERATIONS = int(re.search(r'set\(ARM_DUAL_IMU_IK_MAX_ITERATIONS\s+(\d+)', CONFIG)[1])
+NEUTRAL_J2_OFFSET = float(re.search(r'set\(ARM_IMU_NEUTRAL_J2_OFFSET_RAD\s+([-+0-9.eE]+)', CONFIG)[1])
 
 
 def fk(q, xyz=XYZ, origins=ORIGINS):
@@ -114,6 +115,17 @@ def fk(q, xyz=XYZ, origins=ORIGINS):
         r = matmul(r, rz(ZERO[i]+SIGN[i]*q[i]))
     j = transpose([[SIGN[i]*x for x in cross(axes[i],sub(p,centers[i]))+axes[i]] for i in range(7)])
     return p, r, j
+
+
+def joint_center(q, requested_index):
+    """Return a zero-based joint rotation center in the displayed robot frame."""
+    r, p = MOUNT, [0., 0., 0.]
+    for i in range(requested_index + 1):
+        p = add(p, mv(r, XYZ[i]))
+        r = matmul(r, ORIGINS[i])
+        center = p[:]
+        r = matmul(r, rz(ZERO[i] + SIGN[i] * q[i]))
+    return center
 
 
 def residual(q, p, r):
@@ -237,7 +249,47 @@ def check_math():
         assert abs(norm(rotation_log(rz(a)))-abs(a)) < 1e-6
         if abs(a) > 1e-5:
             assert rotation_log(rz(a))[2]*a > 0
+    # The sensor-zero human chain is horizontal-forward and maps onto the
+    # physical robot neutral pose (protocol J2 +90 deg), not protocol q=0.
+    neutral_protocol = [0.]*7
+    neutral_protocol[1] = NEUTRAL_J2_OFFSET
+    home_position, _, _ = fk(neutral_protocol)
+    home_shoulder = joint_center(neutral_protocol, 1)
+    home_vector = sub(home_position, home_shoulder)
+    x_axis = [x/norm(home_vector) for x in home_vector]
+    z_axis = sub([0.,0.,1.], [x*sum(a*b for a,b in zip(x_axis,[0.,0.,1.])) for x in x_axis])
+    if norm(z_axis) < 1e-6:
+        z_axis = sub([1.,0.,0.], [x*sum(a*b for a,b in zip(x_axis,[1.,0.,0.])) for x in x_axis])
+    z_axis = [x/norm(z_axis) for x in z_axis]
+    y_axis = cross(z_axis, x_axis)
+    y_axis = [x/norm(y_axis) for x in y_axis]
+    expected_map = [[x_axis[row], y_axis[row], z_axis[row]] for row in range(3)]
+    assert norm([MAP[r][c]-expected_map[r][c] for r in range(3) for c in range(3)]) < 2e-5
+    assert sum(MAP[0][i]*(MAP[1][j]*MAP[2][k]-MAP[1][k]*MAP[2][j])
+               for i,j,k in [(0,1,2),(1,2,0),(2,0,1)]) > 0.999
+    human_length = .204 + .120 + .090
+    home_scale = norm(home_vector) / human_length
+    neutral_target = add(home_shoulder, mv(MAP, [home_scale*human_length,0.,0.]))
+    assert norm(sub(neutral_target, home_position)) < 2e-6
+    assert MAP[2][2] > 0.99, 'human +Z must map to viewer +Z'
+    pitch = 0.1
+    pitch_rotation = [[math.cos(pitch),0.,math.sin(pitch)],
+                      [0.,1.,0.],
+                      [-math.sin(pitch),0.,math.cos(pitch)]]
+    identity = [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]]
+    neutral_tip = mv(MAP, [3.,0.,0.])
+    for moving_segment in range(3):
+        human_tip = [0.,0.,0.]
+        for segment in range(3):
+            local_rotation = pitch_rotation if segment == moving_segment else identity
+            human_tip = add(human_tip, mv(local_rotation, [1.,0.,0.]))
+        robot_tip = mv(MAP, human_tip)
+        assert robot_tip[2] < neutral_tip[2], f'positive pitch for segment {moving_segment + 1} inverted in viewer Z'
+    neutral_q, neutral_error, _ = track(neutral_protocol, neutral_target, fk(neutral_protocol)[1])
+    assert max(abs(neutral_q[i]-neutral_protocol[i]) for i in range(7)) < 1e-8 and converged(neutral_error)
     print(f'40 configurations: 6x7 Jacobian max finite-difference error {worst:.3g}; J7 center invariant.')
+    print(f'Neutral human zero maps to robot IMU-neutral J7 center: scale={home_scale:.6f}, residual={norm(sub(neutral_target,home_position))*1000:.4f} mm.')
+    print('Human +Z maps to viewer +Z; positive pitch from each of the three rods moves its tip downward.')
 
 
 def check_tracking():
@@ -256,7 +308,9 @@ def check_tracking():
         worst_position = max(worst_position,norm(e[:3]))
         worst_rotation = max(worst_rotation,norm(e[3:]))
     print(f'30 nearby reachable targets passed: max residual {worst_position*1000:.3f} mm / {worst_rotation:.5f} rad.')
-    pref,rref,_ = fk([0.]*7)
+    neutral_protocol = [0.]*7
+    neutral_protocol[1] = NEUTRAL_J2_OFFSET
+    pref,rref,_ = fk(neutral_protocol)
     # Hand roll about the rod +X changes orientation without changing the
     # three-link endpoint. It must be solved jointly, not as a pitch-only J7.
     q = [0.]*7
@@ -268,9 +322,11 @@ def check_tracking():
     assert converged(e), ('hand roll',norm(e[:3]),norm(e[3:]))
     print(f'Fixed-endpoint hand roll: residual {norm(e[:3])*1000:.3f} mm / {norm(e[3:]):.5f} rad.')
     lengths = [.204,.120,.090]
-    neutral = [sum(lengths),0,0]
-    assert norm(sub(add(pref,mv(MAP,sub(neutral,neutral))),pref)) == 0
-    q = [0.]*7
+    shoulder = joint_center(neutral_protocol, 1)  # URDF second revolute joint / shoulder point
+    home_scale = norm(sub(pref, shoulder)) / sum(lengths)
+    zero_human_target = add(shoulder, mv(MAP, [home_scale*sum(lengths),0,0]))
+    assert norm(sub(zero_human_target, pref)) < 2e-6
+    q = neutral_protocol[:]
     max_position, max_rotation = 0.,0.
     nonconverged = 0
     # Continuous bend/return trajectory, including hand tilt. The hand is
@@ -279,7 +335,7 @@ def check_tracking():
         phase = math.sin(math.pi*frame/120)**2
         rotations = [rz(.15*phase),rz(.75*phase),rpy([.1*phase, .2*phase, .9*phase])]
         human = [sum(mv(rot,[length,0,0])[i] for length,rot in zip(lengths,rotations)) for i in range(3)]
-        p = add(pref,mv(MAP,sub(human,neutral)))
+        p = add(shoulder,mv(MAP,human))
         r = matmul(matmul(matmul(MAP,rotations[2]),transpose(MAP)),rref)
         before = cost(residual(q,p,r))
         q,e,used = track(q,p,r)

@@ -18,6 +18,7 @@
 #define ARM_IK_MAX_OUTPUT_DELTA_RAD   0.10f
 #define ARM_IK_POSITION_TOLERANCE_M   0.005f
 #define ARM_IK_ROTATION_TOLERANCE_RAD 0.025f
+#define ARM_IK_SHOULDER_JOINT_INDEX   1U /* second revolute joint is the shoulder anchor */
 
 /* Protocol q is relative to the new arm's calibrated real zero. These signs
  * match the MATLAB viewer's current J1/J4/J5/J7 direction calibration:
@@ -32,11 +33,15 @@ static const float g_urdf_zero_offset[ARM_IK_JOINT_COUNT] = {
 static const float g_protocol_joint_min[ARM_IK_JOINT_COUNT] = {-3.698492f, -1.900000f, -2.180395f, -3.458762f, -2.100000f, -2.338741f, -2.000000f};
 static const float g_protocol_joint_max[ARM_IK_JOINT_COUNT] = {2.584692f, 1.800000f, 3.000000f, 2.824422f, 2.414324f, 2.897246f, 2.000000f};
 
-/* The three-rod viewer and new-arm viewer use +X forward, +Y left, +Z up. */
+/* Fixed human-display -> robot-base frame map. The IMU KEY zero is a
+ * horizontal-forward human pose, which corresponds to the robot protocol
+ * neutral pose with J2 +90 deg, not protocol q=0. +X follows the J2-to-J7
+ * neutral reach, +Z follows the viewer's world-up direction, and +Y is derived
+ * as +Z cross +X. This preserves the raw-pose rod heights and pitch signs. */
 static const float g_human_to_robot_local[3][3] = {
-    {1.0f, 0.0f, 0.0f},
-    {0.0f, 1.0f, 0.0f},
-    {0.0f, 0.0f, 1.0f},
+    {-0.998928947f, 0.046074535f, 0.004254024f},
+    {-0.046074118f, -0.998938005f, 0.000196211f},
+    {0.004258546f, 0.000000000f, 0.999990932f},
 };
 
 /* New arm URDF revolute joint origins link_002_joint through link_008_joint. */
@@ -90,8 +95,7 @@ typedef struct
     float                      relative_rotation[3][3];
     float                      mapped_relative_rotation[3][3];
     float                      local_map_transpose[3][3];
-    float                      position_delta[3];
-    float                      mapped_delta[3];
+    float                      mapped_human_position[3];
     float                      solution[ARM_IK_JOINT_COUNT];
     float                      error[6];
     float                      jacobian[6][ARM_IK_JOINT_COUNT];
@@ -486,7 +490,8 @@ static uint8_t arm_ik_iterative_solve(const float target_position[3], const floa
  * @brief 清除标零参考和跨周期 IK 分支状态。
  * @param context 输入输出 IK 上下文。
  * @retval 无。
- * @note 同时以当前新机械臂的标定零位计算 J7 旋转中心和基准姿态。
+ * @note 以人体 IMU 按键零点对应的机械臂中立姿态计算 J7 旋转中心和基准姿态；
+ *       该姿态相对协议 q=0 包含 ARM_IMU_NEUTRAL_J2_OFFSET_RAD。
  */
 void arm_ik_reset(Arm_Ik_Context_t *context)
 {
@@ -496,10 +501,19 @@ void arm_ik_reset(Arm_Ik_Context_t *context)
 
     Arm_IK_Workspace_t *workspace = &g_arm_ik_workspace;
     memset(workspace->solution, 0, sizeof(workspace->solution));
+    workspace->solution[ARM_IK_SHOULDER_JOINT_INDEX] = ARM_IMU_NEUTRAL_J2_OFFSET_RAD;
     arm_ik_forward(workspace->solution, &workspace->current, workspace->joint_axis, workspace->joint_origin, &workspace->forward);
-    memcpy(context->reference_robot_position, workspace->current.position, sizeof(context->reference_robot_position));
+    memcpy(context->reference_robot_shoulder_position, workspace->joint_origin[ARM_IK_SHOULDER_JOINT_INDEX],
+           sizeof(context->reference_robot_shoulder_position));
     memcpy(context->reference_robot_rotation, workspace->current.rotation, sizeof(context->reference_robot_rotation));
-    context->position_scale = 1.0f; /* diagnostic compatibility: all lengths stay in metres */
+    float home_reach[3];
+    for (uint8_t i = 0U; i < 3U; ++i)
+        home_reach[i] = workspace->current.position[i] - context->reference_robot_shoulder_position[i];
+    const float human_reach = ARM_IMU_UPPER_LENGTH_M + ARM_IMU_FOREARM_LENGTH_M + ARM_IMU_HAND_LENGTH_M;
+    context->position_scale = human_reach > 1.0e-6f ? arm_ik_vector_norm(home_reach) / human_reach : 1.0f;
+    /* Start the continuous DLS branch at the physical IMU-neutral pose. */
+    memcpy(context->previous_protocol_target, workspace->solution, sizeof(context->previous_protocol_target));
+    context->have_previous_protocol_target = 1U;
 }
 
 /**
@@ -516,7 +530,7 @@ static void arm_ik_raw_from_protocol(const float protocol[ARM_DUAL_IMU_PROTOCOL_
 /**
  * @brief 用七轴阻尼最小二乘求解目标 J7 中心位置和完整手背姿态。
  * @param context 输入输出连续解和标零映射上下文。
- * @param position 人体手部三连杆末端目标位置，单位 m。
+ * @param position 三段人体手臂末端相对肩点的目标位置，单位 m。
  * @param target_rotation 手背目标旋转矩阵。
  * @param protocol_target 输出 J1~J7 协议角，单位 rad。
  * @param raw_target 输出兼容诊断字段，内容与 protocol_target 一致。
@@ -558,7 +572,6 @@ uint8_t arm_ik_solve_protocol(Arm_Ik_Context_t *context, const float position[3]
 
     if (context->neutral_reference_valid == 0U)
     {
-        memcpy(context->neutral_position, position, sizeof(context->neutral_position));
         memcpy(context->neutral_target_rotation, target_rotation, sizeof(context->neutral_target_rotation));
         context->neutral_reference_valid = 1U;
     }
@@ -572,12 +585,13 @@ uint8_t arm_ik_solve_protocol(Arm_Ik_Context_t *context, const float position[3]
      * 与位置目标使用同一个空间变换。 */
     arm_imu_math_matrix_multiply(workspace->relative_rotation, context->reference_robot_rotation, context->robot_target_rotation);
 
-    /* One rigid frame map, no automatic reach scaling or independent axis alignment.
-     * The calibrated human endpoint is anchored to the robot's calibrated J7 center. */
-    for (uint8_t i = 0U; i < 3U; ++i) workspace->position_delta[i] = position[i] - context->neutral_position[i];
-    arm_imu_math_matrix_vector(g_human_to_robot_local, workspace->position_delta, workspace->mapped_delta);
+    /* Express the human hand point relative to the robot's shoulder (J2
+     * rotation center).  The fixed frame map and scale align the straight
+     * forward human zero with the calibrated robot J7 home center. */
+    arm_imu_math_matrix_vector(g_human_to_robot_local, position, workspace->mapped_human_position);
     for (uint8_t i = 0U; i < 3U; ++i)
-        context->robot_target_position[i] = context->reference_robot_position[i] + workspace->mapped_delta[i];
+        context->robot_target_position[i] = context->reference_robot_shoulder_position[i] +
+                                            context->position_scale * workspace->mapped_human_position[i];
 
     memset(workspace->solution, 0, sizeof(workspace->solution));
     if (context->have_previous_protocol_target != 0U)
