@@ -335,7 +335,7 @@ def check_tracking():
         phase = math.sin(math.pi*frame/120)**2
         rotations = [rz(.15*phase),rz(.75*phase),rpy([.1*phase, .2*phase, .9*phase])]
         human = [sum(mv(rot,[length,0,0])[i] for length,rot in zip(lengths,rotations)) for i in range(3)]
-        p = add(shoulder,mv(MAP,human))
+        p = add(shoulder,mv(MAP,[home_scale*x for x in human]))
         r = matmul(matmul(matmul(MAP,rotations[2]),transpose(MAP)),rref)
         before = cost(residual(q,p,r))
         q,e,used = track(q,p,r)
@@ -354,5 +354,6 @@ def check_tracking():
 if __name__ == '__main__':
     check_sources()
     check_math()
+    print('Historical full-pose baseline (53157aa). Run validate_position_ik.py for the current tracker.')
     check_tracking()
-    print('PASS: offline model/reference checks only; firmware and MATLAB runtime NOT executed.')
+    print('PASS: geometry and historical baseline only. No firmware or MATLAB execution.')

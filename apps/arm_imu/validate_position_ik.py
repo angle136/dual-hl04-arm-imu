@@ -3,9 +3,12 @@
 Run with python -B apps/arm_imu/validate_position_ik.py. This exercises a
 numerical reference of arm_ik.c. No compilation, board access or MATLAB.
 """
+import argparse
 import math
 import random
 import re
+import struct
+from pathlib import Path
 from typing import NamedTuple
 
 import validate_retargeting as ref
@@ -201,18 +204,13 @@ def red_line_floor(target, j2_min=None):
 
 
 def check_noise_and_reversal():
-    """Limit synthetic stationary jitter, rapid tracking and a discontinuous reversal."""
+    """Check synthetic stationary jitter and a discontinuous reversal."""
     rng = random.Random(17)
     angles = (.2, .1, .6, .24, .04, .15, .09)
     noisy = [target_for([x+rng.gauss(0., .002) for x in angles]) for _ in range(201)]
     frames = run([target_for(angles)]*150 + noisy)[150:]
     peak, _, _ = report('rest with noise', frames)
     assert peak < 1. and statistics([f.change for f in frames])[2] < .004
-    fast = [target_for((.3*math.sin(i*.12), .75*math.sin(i*.061), .92*math.sin(i*.1),
-                        .3*math.sin(i*.14), -.45*math.sin(i*.15), .82*math.sin(i*.04),
-                        .3*math.sin(i*.09))) for i in range(401)]
-    peak, p95, _ = report('rapid motion', run(fast))
-    assert peak < 15 and p95 < 3
     left = target_for((.22, .9, .25, .9, .42, .2, .9))
     right = target_for((-.3, -.8, .1, -.9, -.3, -.1, -.8))
     reverse = run([left]*8 + [right]*14 + [left]*80)
@@ -220,8 +218,110 @@ def check_noise_and_reversal():
     assert max(f.mm for f in reverse[-10:]) < 5
 
 
+def compare_baseline():
+    """Use the same 121 mapped target poses for the historical and current trackers."""
+    samples = []
+    for i in range(121):
+        a = math.sin(math.pi*i/120)**2
+        samples.append(target_for((0., .15*a, 0., .75*a, .2*a, .1*a, .9*a)))
+    q, previous, baseline = NEUTRAL[:], [0.]*7, []
+    for point, rotation in samples:
+        next_q, e, work = ref.track(q, point, rotation)
+        step = ref.sub(next_q, q)
+        baseline.append(Frame(1000*ref.norm(e[:3]), math.degrees(ref.norm(e[3:])),
+                              max(map(abs, step)), max(map(abs, ref.sub(step, previous))), work))
+        previous, q = step, next_q
+    prior = report('121 legacy', baseline)
+    current = run(samples)
+    updated = report('121 current', current)
+    assert all(x < y for x, y in zip(updated, prior))
+    assert statistics([f.change for f in current])[2] < statistics([f.change for f in baseline])[2]
+
+
+def check_paths():
+    """Continuous movement with independent hand yaw and varying speed."""
+    rng = random.Random(559)
+    frames = []
+    for _ in range(32):
+        up, uy = rng.uniform(-.8, .6), rng.uniform(-1.35, 1.35)
+        fp, fy = up+rng.uniform(-1.55, .8), uy+rng.uniform(-1., 1.)
+        end = (up, uy, fp, fy, fp+rng.uniform(-.7, .7), rng.uniform(-1.4, 1.4), fy+rng.uniform(-.5, .5))
+        frames.extend(run([target_for([x*math.sin(math.pi*i/200)**2 for x in end]) for i in range(201)]))
+    peak, p95, _ = report('32 mixed paths', frames)
+    assert peak < 5 and p95 < 1
+
+    def wave(t):
+        return target_for((.3*math.sin(t*.12), .75*math.sin(t*.061), .92*math.sin(t*.1),
+                           .3*math.sin(t*.14), -.45*math.sin(t*.15), .82*math.sin(t*.04),
+                           .3*math.sin(t*.09)))
+
+    peak, p95, _ = report('rapid motion', run([wave(i) for i in range(401)]))
+    assert peak < 12 and p95 < 2
+    frames = []
+    for i in range(1, 10):
+        frames.extend(run([wave(t*(.6 + .09*i)) for t in range(301)]))
+    peak, p95, _ = report('9 speeds', frames)
+    assert peak < 25 and p95 < 5
+
+
+def measured_red_lines(data):
+    """Read adjacent ARMPOSE + 40-byte CH2 records without guessing across gaps."""
+    records = re.compile(rb'ARMPOSE,(-?\d+(?:,-?\d+){17})\r?\n\xaa\x24(.{37})\xff', re.DOTALL)
+    for match in records.finditer(data):
+        fields = [int(x) for x in match[1].split(b',')]
+        seq, *values, status = struct.unpack('<B8fI', match[2])
+        if status != 2 or any(fields[k] != 1 for k in (1, 2, 3, 13)):
+            continue
+        if not all(math.isfinite(x) for x in values):
+            continue
+        segments = []
+        for index in (5, 9, 14):
+            quat = fields[index:index+4]
+            length = ref.norm(quat)
+            if not 990000 <= length <= 1010000:
+                break
+            w, x, y, z = [c/length for c in quat]
+            segments.append([1-2*(y*y+z*z), 2*(x*y+w*z), 2*(x*z-w*y)])
+        if len(segments) != 3:
+            continue
+        hand = [sum(axis[k]*m for axis, m in zip(segments, LENGTHS)) for k in range(3)]
+        point = ref.add(SHOULDER, ref.mv(ref.MAP, [SCALE*x for x in hand]))
+        actual = ref.joint_center(values[:7], 6)
+        yield fields[0], seq, ref.norm(ref.sub(point, actual))*1000
+
+
+def check_record_reader():
+    """A synthetic CH2 stream including partial records, binary newlines and HOLD."""
+    line = b'ARMPOSE,10,1,1,1,2,1000000,0,0,0,1000000,0,0,0,1,1000000,0,0,0\r\n'
+    frame = b'\xaa\x24' + struct.pack('<B8fI', 10, *NEUTRAL, 0., 2) + b'\xff'
+    hold = frame[:-5] + struct.pack('<I', 1) + b'\xff'
+    moved = line.replace(b'1,1000000,0,0,0\r', b'1,707106,0,707106,0\r')
+    records = list(measured_red_lines(line + frame[:19] + line + hold + line + frame + moved + frame))
+    assert len(records) == 2 and records[0][:2] == (10, 10) and records[0][2] < .002
+    assert abs(records[1][2]-1000*SCALE*LENGTHS[2]*math.sqrt(2)) < .002
+
+
+def read_recording(path):
+    """Report measured CH2 error from an existing local capture. No probe access."""
+    data = path.read_bytes()
+    rows = list(measured_red_lines(data))
+    if not rows:
+        raise SystemExit('No adjacent calibrated ARMPOSE and full-follow 40-byte frames found.')
+    worst = max(rows, key=lambda row: row[2])
+    print(f'Paired full-follow samples {len(rows)} of {data.count(b"ARMPOSE,")} pose markers')
+    print('Recorded red line max/P95/RMS %.3f/%.3f/%.3f mm' % statistics([row[2] for row in rows]))
+    print(f'Peak at ARMPOSE {worst[0]}, joint SEQ {worst[1]}. Assumes default MATLAB scale and calibration.')
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--rtt', type=Path, help='read an existing raw CH2 binary capture instead of running synthetic cases')
+    args = parser.parse_args()
     ref.check_sources()
+    check_record_reader()
+    if args.rtt:
+        read_recording(args.rtt)
+        return
     ref.check_math()
     assert ref.norm(ref.sub(target_for([0.]*6)[0], HOME)) < 2e-6
     assert max(f.mm for f in run([target_for([0.]*6)]*25)) < .002
@@ -239,7 +339,9 @@ def main():
             assert peak < 5 and p95 < 3, name
         if name == 'wrist-roll':
             assert max(f.degrees for f in frames) < 5
+    compare_baseline()
     check_noise_and_reversal()
+    check_paths()
     for group, targets in zip(('standard', 'wide'), held_targets()):
         results = [run([target]*100) for target in targets]
         for tick in (24, 60, 100):

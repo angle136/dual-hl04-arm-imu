@@ -11,7 +11,7 @@
 #define ARM_IK_MAX_ITERATIONS         ARM_DUAL_IMU_IK_MAX_ITERATIONS
 #define ARM_IK_DAMPING                0.008f
 #define ARM_IK_DAMPING_START_M        0.006f
-#define ARM_IK_DAMPING_GAIN           0.09f
+#define ARM_IK_DAMPING_GAIN           0.05f
 #define ARM_IK_EXTRA_DAMPING          0.070f
 #define ARM_IK_ROTATION_WEIGHT        0.009f /* m/rad */
 #define ARM_IK_ROTATION_STEP_RAD      0.085f

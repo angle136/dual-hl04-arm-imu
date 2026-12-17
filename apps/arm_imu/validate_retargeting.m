@@ -6,8 +6,8 @@ function report = validate_retargeting()
 %   Returns the text report, rather than the former six-joint results table.
 
 root = fileparts(mfilename('fullpath'));
-script = fullfile(root, 'validate_retargeting.py');
-[status, report] = system(sprintf('python "%s"', script));
+script = fullfile(root, 'validate_position_ik.py');
+[status, report] = system(sprintf('python -B "%s"', script));
 fprintf('%s', report);
 if status ~= 0
     error('arm_imu:OfflineValidationFailed', ...
